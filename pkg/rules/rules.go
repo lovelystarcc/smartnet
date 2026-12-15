@@ -8,6 +8,7 @@ import (
 var DefaultBypassSuffixes = []string{
 	".ru",
 	".рф",
+	".xn--p1ai",
 	".su",
 	".by",
 	".kz",
@@ -69,6 +70,9 @@ func normalizeDomain(domain string) string {
 func MatchesRule(domain, pattern string) bool {
 	d := normalizeDomain(domain)
 	p := normalizeDomain(pattern)
+	if d == "" || p == "" || p == "." || p == "*." {
+		return false
+	}
 	if strings.HasPrefix(p, "*.") {
 		p = p[1:]
 	}
@@ -78,16 +82,29 @@ func MatchesRule(domain, pattern string) bool {
 	return d == p || strings.HasSuffix(d, "."+p)
 }
 
-// IsLocalOrCaptive checks if domain is local or a captive portal check
-func IsLocalOrCaptive(domain string) bool {
+// IsLocalDomain checks if domain belongs to local intranet/link-local/single-label hostnames
+// that must never be forwarded to public DNS resolvers.
+func IsLocalDomain(domain string) bool {
 	d := normalizeDomain(domain)
-	if d == "localhost" {
+	if d == "" {
+		return false
+	}
+	if d == "localhost" || !strings.Contains(d, ".") {
 		return true
 	}
-	for _, suffix := range []string{".local", ".lan", ".home", ".internal"} {
+	for _, suffix := range []string{".local", ".lan", ".home", ".internal", ".arpa"} {
 		if strings.HasSuffix(d, suffix) {
 			return true
 		}
+	}
+	return false
+}
+
+// IsLocalOrCaptive checks if domain is local or a captive portal check
+func IsLocalOrCaptive(domain string) bool {
+	d := normalizeDomain(domain)
+	if IsLocalDomain(d) {
+		return true
 	}
 	for _, cd := range DefaultCaptiveDomains {
 		if d == cd || strings.HasSuffix(d, "."+cd) {

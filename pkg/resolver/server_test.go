@@ -7,12 +7,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
 	"smartnet/pkg/config"
 	"smartnet/pkg/fakeip"
+	"smartnet/pkg/rules"
 )
 
 func TestIsLocalOrCaptive(t *testing.T) {
@@ -33,9 +35,9 @@ func TestIsLocalOrCaptive(t *testing.T) {
 	}
 
 	for _, tc := range testCases {
-		got := isLocalOrCaptive(tc.domain)
+		got := rules.IsLocalOrCaptive(tc.domain)
 		if got != tc.expected {
-			t.Errorf("isLocalOrCaptive(%q) = %v; want %v", tc.domain, got, tc.expected)
+			t.Errorf("rules.IsLocalOrCaptive(%q) = %v; want %v", tc.domain, got, tc.expected)
 		}
 	}
 }
@@ -498,6 +500,163 @@ func TestFakeIPBypassesVLESSAndProxyServerHosts(t *testing.T) {
 	s.handleDNS(wFail, reqVLESS)
 	if wFail.msg == nil || wFail.msg.Rcode != dns.RcodeServerFailure {
 		t.Fatalf("expected SERVFAIL when fallback fails for VLESS host in Fake-IP mode, got %v", wFail.msg)
+	}
+}
+
+func TestLocalDomainNeverQueriesPublicFallback(t *testing.T) {
+	// 1. Local gateway server responds with 192.168.1.50 after 40ms
+	localPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket local failed: %v", err)
+	}
+	defer localPC.Close()
+
+	localSrv := &dns.Server{
+		PacketConn: localPC,
+		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+			time.Sleep(40 * time.Millisecond)
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Answer = []dns.RR{
+				&dns.A{
+					Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("192.168.1.50"),
+				},
+			}
+			_ = w.WriteMsg(m)
+		}),
+	}
+	go func() { _ = localSrv.ActivateAndServe() }()
+	defer func() { _ = localSrv.Shutdown() }()
+
+	// 2. Public fallback server responds immediately with NXDOMAIN and tracks calls
+	publicPC, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket public failed: %v", err)
+	}
+	defer publicPC.Close()
+
+	var publicQueried atomic.Bool
+	publicSrv := &dns.Server{
+		PacketConn: publicPC,
+		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+			publicQueried.Store(true)
+			m := new(dns.Msg)
+			m.SetRcode(r, dns.RcodeNameError)
+			_ = w.WriteMsg(m)
+		}),
+	}
+	go func() { _ = publicSrv.ActivateAndServe() }()
+	defer func() { _ = publicSrv.Shutdown() }()
+
+	cfg := config.DefaultConfig()
+	s := New(cfg)
+	s.localServers = []string{localPC.LocalAddr().String()}
+	s.fallbackServers = []string{publicPC.LocalAddr().String()}
+
+	req := new(dns.Msg)
+	req.SetQuestion("printer.lan.", dns.TypeA)
+	w := &mockDNSWriter{}
+	s.handleDNS(w, req)
+
+	if w.msg == nil || w.msg.Rcode != dns.RcodeSuccess || len(w.msg.Answer) == 0 {
+		t.Fatalf("expected successful local answer for printer.lan, got %v", w.msg)
+	}
+	gotIP := w.msg.Answer[0].(*dns.A).A
+	if !gotIP.Equal(net.ParseIP("192.168.1.50")) {
+		t.Fatalf("expected 192.168.1.50, got %s", gotIP)
+	}
+	if publicQueried.Load() {
+		t.Fatal("public fallback DNS was queried for local .lan domain (leak!)")
+	}
+}
+
+func TestBypassFailureDoesNotFallThroughToDoH(t *testing.T) {
+	var dohCalled atomic.Bool
+	dohServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		dohCalled.Store(true)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer dohServer.Close()
+
+	failPC, _ := net.ListenPacket("udp", "127.0.0.1:0")
+	failAddr := failPC.LocalAddr().String()
+	_ = failPC.Close()
+
+	cfg := config.DefaultConfig()
+	_ = cfg.AddProfile(&config.Profile{
+		Name:     "bypass-test",
+		Upstream: dohServer.URL,
+		FakeIP:   false,
+	})
+	_ = cfg.SetActive("bypass-test")
+
+	s := New(cfg)
+	s.fallbackServers = []string{failAddr}
+
+	req := new(dns.Msg)
+	req.SetQuestion("yandex.ru.", dns.TypeA)
+	w := &mockDNSWriter{}
+	s.handleDNS(w, req)
+
+	if w.msg == nil || w.msg.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("expected SERVFAIL when domestic bypass fails, got %v", w.msg)
+	}
+	if dohCalled.Load() {
+		t.Fatal("bypass failure must not fall through to DoH")
+	}
+}
+
+func TestCacheCaseInsensitive(t *testing.T) {
+	cfg := config.DefaultConfig()
+	s := New(cfg)
+
+	msg := new(dns.Msg)
+	msg.SetQuestion("example.com.", dns.TypeA)
+	msg.Answer = []dns.RR{
+		&dns.A{
+			Hdr: dns.RR_Header{Name: "example.com.", Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 120},
+			A:   net.ParseIP("93.184.216.34"),
+		},
+	}
+	s.cacheResponse("example.com.:1:1", msg, false)
+
+	req := new(dns.Msg)
+	req.SetQuestion("ExAmPlE.CoM.", dns.TypeA)
+	w := &mockDNSWriter{}
+	s.handleDNS(w, req)
+
+	if w.msg == nil || len(w.msg.Answer) == 0 {
+		t.Fatalf("expected cache hit for mixed-case query ExAmPlE.CoM.")
+	}
+	if w.msg.Question[0].Name != "ExAmPlE.CoM." {
+		t.Errorf("expected preserved question name ExAmPlE.CoM., got %q", w.msg.Question[0].Name)
+	}
+}
+
+func TestFakeIPBlocksHTTPSAndSVCB(t *testing.T) {
+	cfg := config.DefaultConfig()
+	_ = cfg.AddProfile(&config.Profile{
+		Name:     "fakeip-https",
+		Upstream: "https://1.1.1.1/dns-query",
+		FakeIP:   true,
+	})
+	_ = cfg.SetActive("fakeip-https")
+	s := New(cfg)
+
+	for _, qtype := range []uint16{dns.TypeAAAA, dns.TypeHTTPS, dns.TypeSVCB} {
+		req := new(dns.Msg)
+		req.SetQuestion("chatgpt.com.", qtype)
+		w := &mockDNSWriter{}
+		s.handleDNS(w, req)
+
+		if w.msg == nil {
+			t.Fatalf("expected response for qtype %d, got nil", qtype)
+		}
+		if w.msg.Rcode != dns.RcodeSuccess || len(w.msg.Answer) != 0 {
+			t.Fatalf("expected NODATA (NOERROR, 0 answers) for qtype %d in Fake-IP mode, got rcode=%d answers=%d",
+				qtype, w.msg.Rcode, len(w.msg.Answer))
+		}
 	}
 }
 

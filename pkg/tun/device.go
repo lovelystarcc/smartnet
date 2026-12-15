@@ -83,9 +83,15 @@ func (d *Device) setupRoutes() error {
 		if out, err := runElevated("ifconfig", d.name, "198.18.0.1", "198.18.0.1", "netmask", "255.254.0.0", "up"); err != nil {
 			return fmt.Errorf("ifconfig failed: %s (%w)", string(out), err)
 		}
+		// Remove any stale route left over from an ungraceful exit before adding
+		_, _ = runElevated("route", "delete", "-net", "198.18.0.0/15")
 		// Route 198.18.0.0/15 into utun interface
 		if out, err := runElevated("route", "add", "-net", "198.18.0.0/15", "-interface", d.name); err != nil {
-			if !strings.Contains(string(out), "File exists") {
+			if strings.Contains(string(out), "File exists") {
+				if outChg, errChg := runElevated("route", "change", "-net", "198.18.0.0/15", "-interface", d.name); errChg != nil {
+					return fmt.Errorf("route change failed: %s (%w)", string(outChg), errChg)
+				}
+			} else {
 				return fmt.Errorf("route add failed: %s (%w)", string(out), err)
 			}
 		}
@@ -101,19 +107,19 @@ func (d *Device) setupRoutes() error {
 		if out, err := runElevated("ip", "link", "set", "dev", d.name, "up"); err != nil {
 			return fmt.Errorf("ip link set up failed: %s (%w)", string(out), err)
 		}
-		// Route 198.18.0.0/15 into smartnet interface
-		if out, err := runElevated("ip", "route", "add", "198.18.0.0/15", "dev", d.name); err != nil {
-			if !strings.Contains(string(out), "File exists") {
-				return fmt.Errorf("ip route add failed: %s (%w)", string(out), err)
-			}
+		// Route 198.18.0.0/15 into smartnet interface (replace handles stale routes atomically)
+		if out, err := runElevated("ip", "route", "replace", "198.18.0.0/15", "dev", d.name); err != nil {
+			return fmt.Errorf("ip route replace failed: %s (%w)", string(out), err)
 		}
 		log.Printf("[smartnet] Configured Linux route: 198.18.0.0/15 -> %s", d.name)
 
 	case "windows":
 		// Set static IP on adapter
-		if out, err := runElevated("netsh", "interface", "ipv4", "set", "address", fmt.Sprintf("name=\"%s\"", d.name), "source=static", "addr=198.18.0.1", "mask=255.254.0.0"); err != nil {
+		if out, err := runElevated("netsh", "interface", "ipv4", "set", "address", "name="+d.name, "source=static", "addr=198.18.0.1", "mask=255.254.0.0"); err != nil {
 			return fmt.Errorf("netsh set address failed: %s (%w)", string(out), err)
 		}
+		// Remove any stale route before adding
+		_, _ = runElevated("route", "delete", "198.18.0.0", "mask", "255.254.0.0")
 		// Route 198.18.0.0/15
 		if out, err := runElevated("route", "add", "198.18.0.0", "mask", "255.254.0.0", "198.18.0.1", "metric", "1"); err != nil {
 			return fmt.Errorf("route add failed: %s (%w)", string(out), err)
@@ -131,7 +137,7 @@ func (d *Device) teardownRoutes() {
 	case "linux":
 		_, _ = runElevated("ip", "route", "del", "198.18.0.0/15", "dev", d.name)
 	case "windows":
-		_, _ = runElevated("route", "delete", "198.18.0.0")
+		_, _ = runElevated("route", "delete", "198.18.0.0", "mask", "255.254.0.0")
 	}
 }
 

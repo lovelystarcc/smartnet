@@ -25,7 +25,7 @@ function __smartnet_domains
     echo "google.com"
 end
 
-set -l commands on off toggle status test list use add remove setup service daemon update completion run env proxy fakeip bypass tun vpn dns uninstall version help
+set -l commands on off toggle status test list use add remove setup service daemon log update completion run env proxy fakeip bypass tun vpn dns uninstall version help
 
 for cmd in smartnet smartdns
     complete -c $cmd -f
@@ -43,6 +43,7 @@ for cmd in smartnet smartdns
     complete -c $cmd -n "not __fish_seen_subcommand_from $commands" -a setup -d "Quick configure DoH on a new machine"
     complete -c $cmd -n "not __fish_seen_subcommand_from $commands" -a service -d "Manage system daemon (launchd/systemd)"
     complete -c $cmd -n "not __fish_seen_subcommand_from $commands" -a daemon -d "Run DNS and proxy server in foreground"
+    complete -c $cmd -n "not __fish_seen_subcommand_from $commands" -a log -d "Show or follow daemon log output"
     complete -c $cmd -n "not __fish_seen_subcommand_from $commands" -a update -d "Update SmartNet to latest version"
     complete -c $cmd -n "not __fish_seen_subcommand_from $commands" -a uninstall -d "Completely remove SmartNet from system"
     complete -c $cmd -n "not __fish_seen_subcommand_from $commands" -a completion -d "Generate shell auto-completion script"
@@ -62,6 +63,7 @@ for cmd in smartnet smartdns
     complete -c $cmd -n "__fish_seen_subcommand_from on" -a "(__smartnet_profiles)" -d "Profile"
     complete -c $cmd -n "__fish_seen_subcommand_from test" -a "(__smartnet_domains)" -d "Domain"
     complete -c $cmd -n "__fish_seen_subcommand_from service" -a "install uninstall start stop restart status"
+    complete -c $cmd -n "__fish_seen_subcommand_from log" -a "-f --follow -n --lines -c --clear"
     complete -c $cmd -n "__fish_seen_subcommand_from uninstall" -l purge -d "Purge all configuration profiles and data"
     complete -c $cmd -n "__fish_seen_subcommand_from proxy" -a "status run set"
     complete -c $cmd -n "__fish_seen_subcommand_from fakeip" -a "on off status clear"
@@ -82,7 +84,7 @@ _smartnet_completions() {
     local cur prev commands
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    commands="on off toggle status test list use add remove setup service daemon update uninstall completion run env proxy fakeip bypass tun vpn dns version help"
+    commands="on off toggle status test list use add remove setup service daemon log update uninstall completion run env proxy fakeip bypass tun vpn dns version help"
 
     case "$prev" in
         smartnet|smartdns)
@@ -100,6 +102,10 @@ _smartnet_completions() {
             ;;
         service)
             COMPREPLY=($(compgen -W "install uninstall start stop restart status" -- "$cur"))
+            return 0
+            ;;
+        log)
+            COMPREPLY=($(compgen -W "-f --follow -n --lines -c --clear" -- "$cur"))
             return 0
             ;;
         proxy)
@@ -159,6 +165,7 @@ _smartnet() {
         'setup:Quick configure DoH on a new machine'
         'service:Manage system daemon (launchd/systemd)'
         'daemon:Run DNS and proxy server in foreground'
+        'log:Show or follow daemon log output'
         'update:Update SmartNet to latest version'
         'uninstall:Completely remove SmartNet from system'
         'completion:Generate shell auto-completion script'
@@ -190,6 +197,9 @@ _smartnet() {
                     ;;
                 service)
                     _values 'service commands' install uninstall start stop restart status
+                    ;;
+                log)
+                    _values 'log options' -f --follow -n --lines -c --clear
                     ;;
                 proxy)
                     _values 'proxy commands' status run set
@@ -250,6 +260,7 @@ Register-ArgumentCompleter -Native -CommandName smartnet, smartdns -ScriptBlock 
             [System.Management.Automation.CompletionResult]::new('setup', 'setup', 'ParameterValue', 'Quick configure DoH on a new machine'),
             [System.Management.Automation.CompletionResult]::new('service', 'service', 'ParameterValue', 'Manage system daemon'),
             [System.Management.Automation.CompletionResult]::new('daemon', 'daemon', 'ParameterValue', 'Run DNS and proxy server in foreground'),
+            [System.Management.Automation.CompletionResult]::new('log', 'log', 'ParameterValue', 'Show or follow daemon log output'),
             [System.Management.Automation.CompletionResult]::new('update', 'update', 'ParameterValue', 'Update SmartNet to latest version'),
             [System.Management.Automation.CompletionResult]::new('uninstall', 'uninstall', 'ParameterValue', 'Completely remove SmartNet from system'),
             [System.Management.Automation.CompletionResult]::new('completion', 'completion', 'ParameterValue', 'Generate shell auto-completion script'),
@@ -283,6 +294,12 @@ Register-ArgumentCompleter -Native -CommandName smartnet, smartdns -ScriptBlock 
             $subs = @('install', 'uninstall', 'start', 'stop', 'restart', 'status')
             $subs | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
                 [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', 'Service command')
+            }
+        }
+        'log' {
+            $subs = @('-f', '--follow', '-n', '--lines', '-c', '--clear')
+            $subs | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+                [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', 'Log flag')
             }
         }
         'proxy' {

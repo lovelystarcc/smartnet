@@ -25,6 +25,7 @@ func TestShouldBypass(t *testing.T) {
 		{"mail.ru", nil, nil, true},
 		{"kremlin.ru", nil, nil, true},
 		{"президент.рф", nil, nil, true},
+		{"xn--d1abbgf6aiiy.xn--p1ai", nil, nil, true},
 		{"test.su", nil, nil, true},
 		{"onliner.by", nil, nil, true},
 		{"tengrinews.kz", nil, nil, true},
@@ -57,5 +58,36 @@ func TestShouldBypass(t *testing.T) {
 		if result != tc.expected {
 			t.Errorf("ShouldBypass(%q) = %v; expected %v", tc.domain, result, tc.expected)
 		}
+	}
+}
+
+func TestIsLocalDomain(t *testing.T) {
+	local := []string{"router.lan", "printer.local", "nas.home", "corp.internal", "1.1.168.192.in-addr.arpa", "myrouter", "localhost", "localhost."}
+	for _, d := range local {
+		if !IsLocalDomain(d) {
+			t.Errorf("IsLocalDomain(%q) = false; want true", d)
+		}
+	}
+
+	nonLocal := []string{"", "captive.apple.com", "yandex.ru", "google.com", "connectivitycheck.gstatic.com"}
+	for _, d := range nonLocal {
+		if IsLocalDomain(d) {
+			t.Errorf("IsLocalDomain(%q) = true; want false", d)
+		}
+	}
+}
+
+func TestMatchesRuleEdgeCases(t *testing.T) {
+	if MatchesRule("example.com", "") {
+		t.Error("empty pattern must not match")
+	}
+	if MatchesRule("example.com", ".") {
+		t.Error("dot pattern must not match")
+	}
+	if MatchesRule("example.com", "*.") {
+		t.Error("wildcard-dot pattern must not match")
+	}
+	if MatchesRule("", "example.com") {
+		t.Error("empty domain must not match")
 	}
 }

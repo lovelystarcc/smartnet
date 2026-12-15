@@ -1,7 +1,6 @@
 package service
 
 import (
-	"bytes"
 	"fmt"
 	"net"
 	"os"
@@ -15,6 +14,7 @@ import (
 
 	"smartnet/pkg/config"
 	"smartnet/pkg/network"
+	"smartnet/pkg/proxy"
 
 	"github.com/miekg/dns"
 )
@@ -295,18 +295,40 @@ func Restart() error {
 	return Start()
 }
 
-func Status() (bool, int, error) {
-	if runtime.GOOS == "darwin" {
-		for _, proc := range []string{"smartnet", "smartdns"} {
-			cmdPgrep := exec.Command("pgrep", "-x", proc)
-			if out, err := cmdPgrep.Output(); err == nil {
-				pidStr := strings.TrimSpace(strings.Split(string(out), "\n")[0])
-				if pid, err := strconv.Atoi(pidStr); err == nil && pid > 0 {
-					return true, pid, nil
-				}
-			}
-		}
+func parseOtherPID(pgrepOutput string, currentPID int) (int, bool) {
+	return findDaemonPIDFromPgrep(pgrepOutput, currentPID, nil)
+}
 
+func findDaemonPIDFromPgrep(pgrepOutput string, currentPID int, isDaemon func(int) bool) (int, bool) {
+	for _, line := range strings.Split(pgrepOutput, "\n") {
+		pidStr := strings.TrimSpace(line)
+		if pidStr == "" {
+			continue
+		}
+		pid, err := strconv.Atoi(pidStr)
+		if err != nil || pid <= 0 || pid == currentPID {
+			continue
+		}
+		if isDaemon != nil && !isDaemon(pid) {
+			continue
+		}
+		return pid, true
+	}
+	return 0, false
+}
+
+func isDaemonProcess(pid int) bool {
+	cmd := exec.Command("ps", "-p", strconv.Itoa(pid), "-o", "args=")
+	out, err := cmd.Output()
+	if err != nil {
+		return true
+	}
+	return strings.Contains(string(out), "daemon")
+}
+
+func Status() (bool, int, error) {
+	currentPID := os.Getpid()
+	if runtime.GOOS == "darwin" {
 		for _, label := range []string{MacLabel, LegacyMacLabel} {
 			cmdPrint := exec.Command("launchctl", "print", "system/"+label)
 			if out, err := cmdPrint.Output(); err == nil {
@@ -318,6 +340,15 @@ func Status() (bool, int, error) {
 						return true, pid, nil
 					}
 					return true, 0, nil
+				}
+			}
+		}
+
+		for _, proc := range []string{"smartnet", "smartdns"} {
+			cmdPgrep := exec.Command("pgrep", "-x", proc)
+			if out, err := cmdPgrep.Output(); err == nil {
+				if pid, ok := findDaemonPIDFromPgrep(string(out), currentPID, isDaemonProcess); ok {
+					return true, pid, nil
 				}
 			}
 		}
@@ -346,9 +377,8 @@ func Status() (bool, int, error) {
 		for _, proc := range []string{"smartnet", "smartdns"} {
 			cmdPgrep := exec.Command("pgrep", "-x", proc)
 			if pOut, err := cmdPgrep.Output(); err == nil {
-				pidStr := strings.TrimSpace(strings.Split(string(pOut), "\n")[0])
-				if p, err := strconv.Atoi(pidStr); err == nil && p > 0 {
-					return true, p, nil
+				if pid, ok := findDaemonPIDFromPgrep(string(pOut), currentPID, isDaemonProcess); ok {
+					return true, pid, nil
 				}
 			}
 		}
@@ -385,7 +415,12 @@ func IsSystemDNSSet(iface string) bool {
 		if err != nil {
 			return false
 		}
-		return bytes.Contains(out, []byte("127.0.0.1"))
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.TrimSpace(line) == "127.0.0.1" {
+				return true
+			}
+		}
+		return false
 	}
 	if runtime.GOOS == "linux" {
 		return network.IsLinuxDNSSet(iface)
@@ -471,6 +506,20 @@ func windowsStart() error {
 }
 
 func windowsStop() error {
+	// Ask the daemon to shut down gracefully via local IPC so TUN routes & adapter close cleanly
+	proxyAddr := "127.0.0.1:7890"
+	if cfg, err := config.Load(); err == nil && cfg != nil && cfg.ProxyAddr != "" {
+		proxyAddr = cfg.ProxyAddr
+	}
+	if err := proxy.RequestDaemonShutdown(proxyAddr); err == nil {
+		for i := 0; i < 20; i++ {
+			time.Sleep(100 * time.Millisecond)
+			if !IsListening() && !proxy.IsListening(proxyAddr) {
+				break
+			}
+		}
+	}
+
 	currentPID := os.Getpid()
 	cmdSch1 := exec.Command("schtasks", "/end", "/tn", "smartnet")
 	hideWindow(cmdSch1)

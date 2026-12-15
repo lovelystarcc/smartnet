@@ -65,6 +65,7 @@ type Server struct {
 	state            UpstreamState
 	consecutiveFails int
 	fallbackServers  []string
+	localServers     []string
 }
 
 func New(cfg *config.Config) *Server {
@@ -217,31 +218,6 @@ func (s *Server) getFallbackServers() []string {
 	return servers
 }
 
-func isLocalOrCaptive(domain string) bool {
-	d := strings.ToLower(strings.TrimSuffix(domain, "."))
-	if strings.HasSuffix(d, ".local") || strings.HasSuffix(d, ".lan") ||
-		strings.HasSuffix(d, ".home") || strings.HasSuffix(d, ".internal") ||
-		d == "localhost" {
-		return true
-	}
-	captiveDomains := []string{
-		"captive.apple.com",
-		"connectivitycheck.gstatic.com",
-		"connectivitycheck.android.com",
-		"detectportal.firefox.com",
-		"msftconnecttest.com",
-		"ipv6.msftconnecttest.com",
-		"www.msftconnecttest.com",
-		"networkcheck.kde.org",
-	}
-	for _, cd := range captiveDomains {
-		if d == cd || strings.HasSuffix(d, "."+cd) {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Server) Start() error {
 	addr := s.cfg.ListenAddr
 	if addr == "" {
@@ -384,8 +360,32 @@ func (s *Server) healthCheckLoop() {
 	}
 }
 
+func (s *Server) getLocalGatewayServers() []string {
+	if len(s.localServers) > 0 {
+		return s.localServers
+	}
+	if gw := network.GetPhysicalGateway(); gw != "" {
+		return []string{gw + ":53"}
+	}
+	return nil
+}
+
+func (s *Server) queryLocalOnly(r *dns.Msg) (*dns.Msg, error) {
+	locals := s.getLocalGatewayServers()
+	if len(locals) == 0 {
+		return nil, fmt.Errorf("no local gateway DNS available")
+	}
+	return s.queryServers(r, locals)
+}
+
 func (s *Server) queryFallback(r *dns.Msg) (*dns.Msg, error) {
-	fallbacks := s.getFallbackServers()
+	return s.queryServers(r, s.getFallbackServers())
+}
+
+func (s *Server) queryServers(r *dns.Msg, servers []string) (*dns.Msg, error) {
+	if len(servers) == 0 {
+		return nil, fmt.Errorf("no DNS servers configured")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
@@ -393,9 +393,9 @@ func (s *Server) queryFallback(r *dns.Msg) (*dns.Msg, error) {
 		msg *dns.Msg
 		err error
 	}
-	ch := make(chan result, len(fallbacks))
+	ch := make(chan result, len(servers))
 
-	for _, target := range fallbacks {
+	for _, target := range servers {
 		go func(srv string) {
 			c := &dns.Client{
 				Net:     "udp",
@@ -413,7 +413,7 @@ func (s *Server) queryFallback(r *dns.Msg) (*dns.Msg, error) {
 
 	var lastErr error
 	var lastMsg *dns.Msg
-	for i := 0; i < len(fallbacks); i++ {
+	for i := 0; i < len(servers); i++ {
 		select {
 		case res := <-ch:
 			if res.err == nil && res.msg != nil {
@@ -422,7 +422,7 @@ func (s *Server) queryFallback(r *dns.Msg) (*dns.Msg, error) {
 					cancel()
 					return res.msg, nil
 				}
-				// Save transient/refusal message but keep waiting for other fallbacks to succeed
+				// Save transient/refusal message but keep waiting for other servers to succeed
 				lastMsg = res.msg
 			} else if res.err != nil {
 				lastErr = res.err
@@ -434,7 +434,7 @@ func (s *Server) queryFallback(r *dns.Msg) (*dns.Msg, error) {
 			if lastErr != nil {
 				return nil, lastErr
 			}
-			return nil, fmt.Errorf("fallback query timed out")
+			return nil, fmt.Errorf("DNS query timed out")
 		}
 	}
 
@@ -444,7 +444,7 @@ func (s *Server) queryFallback(r *dns.Msg) (*dns.Msg, error) {
 	if lastErr != nil {
 		return nil, lastErr
 	}
-	return nil, fmt.Errorf("all fallback resolvers failed")
+	return nil, fmt.Errorf("all resolvers failed")
 }
 
 func (s *Server) cacheResponse(cacheKey string, resp *dns.Msg, isFallback bool) {
@@ -508,6 +508,67 @@ func (s *Server) cacheResponse(cacheKey string, resp *dns.Msg, isFallback bool) 
 	}
 }
 
+func (s *Server) lookupCache(cacheKey string, r *dns.Msg) (*dns.Msg, bool) {
+	s.cacheMu.RLock()
+	item, found := s.cache[cacheKey]
+	s.cacheMu.RUnlock()
+
+	if !found || !time.Now().Before(item.expires) {
+		return nil, false
+	}
+
+	remainingSec := uint32(time.Until(item.expires).Seconds())
+	if remainingSec < 1 {
+		remainingSec = 1
+	}
+	resp := item.msg.Copy()
+	resp.Id = r.Id
+	if len(r.Question) > 0 {
+		resp.Question = r.Question
+	}
+	// Adjust TTL of all records to reflect remaining cache lifetime
+	for _, rr := range resp.Answer {
+		if h := rr.Header(); h != nil && h.Ttl > remainingSec {
+			h.Ttl = remainingSec
+		}
+	}
+	for _, rr := range resp.Ns {
+		if h := rr.Header(); h != nil && h.Ttl > remainingSec {
+			h.Ttl = remainingSec
+		}
+	}
+	for _, rr := range resp.Extra {
+		if h := rr.Header(); h != nil && h.Rrtype != dns.TypeOPT && h.Ttl > remainingSec {
+			h.Ttl = remainingSec
+		}
+	}
+	return resp, true
+}
+
+func writeDNSResponse(w dns.ResponseWriter, r, resp *dns.Msg) {
+	resp.Id = r.Id
+	if len(r.Question) > 0 {
+		resp.Question = r.Question
+	}
+	isUDP := false
+	if la := w.LocalAddr(); la != nil && strings.HasPrefix(la.Network(), "udp") {
+		isUDP = true
+	} else if _, ok := w.RemoteAddr().(*net.UDPAddr); ok {
+		isUDP = true
+	}
+	if isUDP {
+		maxSize := 512
+		if opt := r.IsEdns0(); opt != nil && int(opt.UDPSize()) > maxSize {
+			maxSize = int(opt.UDPSize())
+			if maxSize > 4096 {
+				maxSize = 4096
+			}
+		}
+		resp.Truncate(maxSize)
+	}
+	_ = w.WriteMsg(resp)
+}
+
 func (s *Server) handleDNS(w dns.ResponseWriter, r *dns.Msg) {
 	if len(r.Question) == 0 {
 		dns.HandleFailed(w, r)
@@ -515,7 +576,7 @@ func (s *Server) handleDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 
 	q := r.Question[0]
-	cacheKey := fmt.Sprintf("%s:%d:%d", q.Name, q.Qtype, q.Qclass)
+	cacheKey := fmt.Sprintf("%s:%d:%d", strings.ToLower(q.Name), q.Qtype, q.Qclass)
 
 	// 0. Disable browser DoH canary (e.g. Mozilla Firefox Canary domain)
 	// Returning NXDOMAIN instructs browsers to disable internal DoH and use system DNS.
@@ -539,17 +600,45 @@ func (s *Server) handleDNS(w dns.ResponseWriter, r *dns.Msg) {
 	isInfra := isProfileInfraHost(q.Name, active)
 
 	// 1. Split DNS Check: profile infra hosts (VLESS/proxy/DoH) & domestic/LAN bypass
-	if isInfra || rules.ShouldBypass(q.Name, customBypass, customProxy) {
+	if isInfra {
 		resp, err := s.queryFallback(r)
 		if err == nil && resp != nil {
-			resp.Id = r.Id
-			_ = w.WriteMsg(resp)
+			writeDNSResponse(w, r, resp)
 			return
 		}
-		if isInfra || fakeIPEnabled {
+		dns.HandleFailed(w, r)
+		return
+	} else if rules.ShouldBypass(q.Name, customBypass, customProxy) {
+		if rules.IsLocalDomain(q.Name) {
+			// Local/LAN domains must query ONLY the local gateway, never public DNS
+			resp, err := s.queryLocalOnly(r)
+			if err == nil && resp != nil {
+				writeDNSResponse(w, r, resp)
+				return
+			}
 			dns.HandleFailed(w, r)
 			return
 		}
+
+		isCaptive := rules.IsLocalOrCaptive(q.Name)
+		if !isCaptive {
+			if cachedResp, ok := s.lookupCache(cacheKey, r); ok {
+				writeDNSResponse(w, r, cachedResp)
+				return
+			}
+		}
+
+		resp, err := s.queryFallback(r)
+		if err == nil && resp != nil {
+			if !isCaptive {
+				s.cacheResponse(cacheKey, resp, false)
+			}
+			writeDNSResponse(w, r, resp)
+			return
+		}
+		// Never fall through to Fake-IP or DoH when a bypassed domain fails to resolve
+		dns.HandleFailed(w, r)
+		return
 	}
 
 	// 2. Fake-IP Handling for non-bypassed target domains
@@ -571,49 +660,22 @@ func (s *Server) handleDNS(w dns.ResponseWriter, r *dns.Msg) {
 						A: fakeIP,
 					},
 				}
-				_ = w.WriteMsg(m)
+				writeDNSResponse(w, r, m)
 				return
 			}
-		} else if q.Qtype == dns.TypeAAAA {
-			// NODATA for AAAA in Fake-IP mode prevents IPv6 leaks
+		} else if q.Qtype == dns.TypeAAAA || q.Qtype == dns.TypeHTTPS || q.Qtype == dns.TypeSVCB {
+			// NODATA for AAAA/HTTPS/SVCB in Fake-IP mode prevents IPv6 and ECH/hint leaks
 			m := new(dns.Msg)
 			m.SetReply(r)
 			m.Authoritative = true
-			_ = w.WriteMsg(m)
+			writeDNSResponse(w, r, m)
 			return
 		}
 	}
 
 	// 3. Check cache
-	s.cacheMu.RLock()
-	item, found := s.cache[cacheKey]
-	s.cacheMu.RUnlock()
-
-	now := time.Now()
-	if found && now.Before(item.expires) {
-		remainingSec := uint32(time.Until(item.expires).Seconds())
-		if remainingSec < 1 {
-			remainingSec = 1
-		}
-		resp := item.msg.Copy()
-		resp.Id = r.Id
-		// Adjust TTL of all records to reflect remaining cache lifetime
-		for _, rr := range resp.Answer {
-			if h := rr.Header(); h != nil && h.Ttl > remainingSec {
-				h.Ttl = remainingSec
-			}
-		}
-		for _, rr := range resp.Ns {
-			if h := rr.Header(); h != nil && h.Ttl > remainingSec {
-				h.Ttl = remainingSec
-			}
-		}
-		for _, rr := range resp.Extra {
-			if h := rr.Header(); h != nil && h.Rrtype != dns.TypeOPT && h.Ttl > remainingSec {
-				h.Ttl = remainingSec
-			}
-		}
-		_ = w.WriteMsg(resp)
+	if cachedResp, ok := s.lookupCache(cacheKey, r); ok {
+		writeDNSResponse(w, r, cachedResp)
 		return
 	}
 
@@ -694,8 +756,7 @@ func (s *Server) handleDNS(w dns.ResponseWriter, r *dns.Msg) {
 
 	res := val.(queryResult)
 	resp := res.resp.Copy()
-	resp.Id = r.Id
-	_ = w.WriteMsg(resp)
+	writeDNSResponse(w, r, resp)
 }
 
 func extractHostname(rawURL string) string {
@@ -742,10 +803,6 @@ func isProfileInfraHost(qName string, active *config.Profile) bool {
 		}
 	}
 	return false
-}
-
-func (s *Server) queryDoH(req *dns.Msg, dohURL string) (*dns.Msg, error) {
-	return s.queryDoHWithTimeout(req, dohURL, 3*time.Second)
 }
 
 func (s *Server) queryDoHWithTimeout(req *dns.Msg, dohURL string, timeout time.Duration) (*dns.Msg, error) {

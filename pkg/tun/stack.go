@@ -247,7 +247,7 @@ func (st *Stack) forwardTCP(localConn net.Conn, destIP net.IP, destPort uint16) 
 	}
 	targetAddr := net.JoinHostPort(targetHost, strconv.Itoa(int(destPort)))
 
-	remoteConn, err := proxy.Dial(st.cfg, "tcp", targetAddr)
+	remoteConn, err := proxy.DialContext(st.ctx, st.cfg, "tcp", targetAddr)
 	if err != nil {
 		return
 	}
@@ -295,6 +295,13 @@ func (st *Stack) handleUDP(r *udp.ForwarderRequest) bool {
 	return true
 }
 
+var udpBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 65535)
+		return &b
+	},
+}
+
 func (st *Stack) forwardUDP(localConn net.Conn, destIP net.IP, destPort uint16) {
 	defer localConn.Close()
 
@@ -308,18 +315,30 @@ func (st *Stack) forwardUDP(localConn net.Conn, destIP net.IP, destPort uint16) 
 	}
 	targetAddr := net.JoinHostPort(targetHost, strconv.Itoa(int(destPort)))
 
-	remoteConn, err := proxy.Dial(st.cfg, "udp", targetAddr)
+	remoteConn, err := proxy.DialContext(st.ctx, st.cfg, "udp", targetAddr)
 	if err != nil {
 		return
 	}
 	defer remoteConn.Close()
 
-	done := make(chan struct{}, 2)
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = localConn.Close()
+			_ = remoteConn.Close()
+		})
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
 
 	// local -> remote
 	go func() {
-		defer func() { done <- struct{}{} }()
-		buf := make([]byte, 65535)
+		defer wg.Done()
+		defer closeBoth()
+		bufPtr := udpBufPool.Get().(*[]byte)
+		defer udpBufPool.Put(bufPtr)
+		buf := *bufPtr
 		for {
 			_ = localConn.SetReadDeadline(time.Now().Add(60 * time.Second))
 			n, err := localConn.Read(buf)
@@ -337,8 +356,11 @@ func (st *Stack) forwardUDP(localConn net.Conn, destIP net.IP, destPort uint16) 
 
 	// remote -> local
 	go func() {
-		defer func() { done <- struct{}{} }()
-		buf := make([]byte, 65535)
+		defer wg.Done()
+		defer closeBoth()
+		bufPtr := udpBufPool.Get().(*[]byte)
+		defer udpBufPool.Put(bufPtr)
+		buf := *bufPtr
 		for {
 			_ = remoteConn.SetReadDeadline(time.Now().Add(60 * time.Second))
 			n, err := remoteConn.Read(buf)
@@ -354,5 +376,5 @@ func (st *Stack) forwardUDP(localConn net.Conn, destIP net.IP, destPort uint16) 
 		}
 	}()
 
-	<-done
+	wg.Wait()
 }

@@ -7,8 +7,10 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"smartnet/pkg/fakeip"
 	"smartnet/pkg/network"
@@ -51,9 +53,10 @@ type Result struct {
 	Error    string
 }
 
+var ansiEscapeRe = regexp.MustCompile(`\033\[[0-9;]*m`)
+
 func visibleLen(s string) int {
-	re := regexp.MustCompile(`\033\[[0-9;]*m`)
-	return len(re.ReplaceAllString(s, ""))
+	return utf8.RuneCountInString(ansiEscapeRe.ReplaceAllString(s, ""))
 }
 
 func pad(s string, width int) string {
@@ -61,15 +64,7 @@ func pad(s string, width int) string {
 	if vl >= width {
 		return s
 	}
-	return s + string(make([]byte, width-vl))
-}
-
-func padLeft(s string, width int) string {
-	vl := visibleLen(s)
-	if vl >= width {
-		return s
-	}
-	return string(make([]byte, width-vl)) + s
+	return s + strings.Repeat(" ", width-vl)
 }
 
 func Run(domains []string, vpsHost string) {
@@ -100,11 +95,11 @@ func Run(domains []string, vpsHost string) {
 		pad(Bold+"HTTP"+Reset, colHTTP),
 	)
 	sep := fmt.Sprintf(" %s %s %s %s %s",
-		Dim+stringsRepeat("─", 32)+Reset,
-		Dim+stringsRepeat("─", 12)+Reset,
-		Dim+stringsRepeat("─", 28)+Reset,
-		Dim+stringsRepeat("─", 12)+Reset,
-		Dim+stringsRepeat("─", 7)+Reset,
+		Dim+strings.Repeat("─", 32)+Reset,
+		Dim+strings.Repeat("─", 12)+Reset,
+		Dim+strings.Repeat("─", 28)+Reset,
+		Dim+strings.Repeat("─", 12)+Reset,
+		Dim+strings.Repeat("─", 7)+Reset,
 	)
 
 	fmt.Println(header)
@@ -198,7 +193,7 @@ func Run(domains []string, vpsHost string) {
 	}
 
 	fmt.Println()
-	fmt.Println(Dim + stringsRepeat("─", 77) + Reset)
+	fmt.Println(Dim + strings.Repeat("─", 77) + Reset)
 
 	avgDNS := 0.0
 	if countDNS > 0 {
@@ -214,14 +209,6 @@ func Run(domains []string, vpsHost string) {
 		Green, avgTLS, Reset,
 		time.Since(start).Seconds(),
 	)
-}
-
-func stringsRepeat(s string, count int) string {
-	res := ""
-	for i := 0; i < count; i++ {
-		res += s
-	}
-	return res
 }
 
 func testDomain(domain, vpsIP string) *Result {

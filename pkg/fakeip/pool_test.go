@@ -24,6 +24,15 @@ func TestPoolAllocationAndLookup(t *testing.T) {
 	if pool.IsFakeIP(net.ParseIP("198.18.0.1")) {
 		t.Fatal("198.18.0.1 should not be considered a Fake-IP (reserved for TUN adapter)")
 	}
+	if pool.IsFakeIP(net.ParseIP("198.18.0.0")) {
+		t.Fatal("198.18.0.0 (network address) should not be considered a Fake-IP")
+	}
+	if pool.IsFakeIP(net.ParseIP("198.19.255.255")) {
+		t.Fatal("198.19.255.255 (broadcast address) should not be considered a Fake-IP")
+	}
+	if !pool.IsFakeIP(net.ParseIP("198.19.255.254")) {
+		t.Fatal("198.19.255.254 should be considered a valid Fake-IP")
+	}
 
 	// Repeated allocation returns same IP
 	ip1Again := pool.Allocate(domain1)

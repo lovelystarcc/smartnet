@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -96,6 +98,45 @@ func getLegacyConfigPath() string {
 	return "/etc/smartdns/config.json"
 }
 
+func getTargetUnixUser() string {
+	if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
+		return sudoUser
+	}
+	if runtime.GOOS == "darwin" {
+		return getConsoleUser()
+	}
+	return ""
+}
+
+func extractHomeOwnerUser(targetPath string) string {
+	cleaned := filepath.Clean(targetPath)
+	parts := strings.Split(strings.TrimPrefix(cleaned, string(filepath.Separator)), string(filepath.Separator))
+	if len(parts) >= 3 && (parts[0] == "Users" || parts[0] == "home") && parts[1] != "" && parts[1] != "Shared" {
+		return parts[1]
+	}
+	return ""
+}
+
+func chownIfUserHome(targetPath, targetDir string) {
+	if runtime.GOOS == "windows" || os.Geteuid() != 0 {
+		return
+	}
+	owner := extractHomeOwnerUser(targetPath)
+	if owner == "" {
+		return
+	}
+	u, err := user.Lookup(owner)
+	if err != nil {
+		return
+	}
+	uid, err1 := strconv.Atoi(u.Uid)
+	gid, err2 := strconv.Atoi(u.Gid)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	_ = os.Chown(targetDir, uid, gid)
+	_ = os.Chown(targetPath, uid, gid)
+}
 func getConsoleUser() string {
 	cmd := exec.Command("stat", "-f", "%Su", "/dev/console")
 	out, err := cmd.Output()
@@ -200,9 +241,12 @@ func GetConfigPath() string {
 	}
 	if os.Geteuid() == 0 {
 		if runtime.GOOS == "darwin" {
-			if u := getConsoleUser(); u != "" {
+			if u := getTargetUnixUser(); u != "" {
 				userPath := filepath.Join("/Users", u, ".config", "smartnet", "config.json")
 				if _, err := os.Stat(userPath); err == nil {
+					return userPath
+				}
+				if _, err := os.Stat("/etc/smartnet/config.json"); os.IsNotExist(err) {
 					return userPath
 				}
 			}
@@ -212,8 +256,8 @@ func GetConfigPath() string {
 	home, err := os.UserHomeDir()
 	if err == nil {
 		userPath := filepath.Join(home, ".config", "smartnet", "config.json")
-		// If system config exists and user config doesn't, default to system
-		if _, err := os.Stat("/etc/smartnet/config.json"); err == nil {
+		// If system config exists (even if unreadable without sudo) and user config doesn't, point to system config
+		if _, err := os.Stat("/etc/smartnet/config.json"); err == nil || os.IsPermission(err) {
 			if _, err2 := os.Stat(userPath); os.IsNotExist(err2) {
 				return "/etc/smartnet/config.json"
 			}
@@ -221,6 +265,18 @@ func GetConfigPath() string {
 		return userPath
 	}
 	return "/etc/smartnet/config.json"
+}
+
+func (c *Config) applyDefaults() {
+	if c.Profiles == nil {
+		c.Profiles = make(map[string]*Profile)
+	}
+	if c.ListenAddr == "" {
+		c.ListenAddr = "127.0.0.1:53"
+	}
+	if c.ProxyAddr == "" {
+		c.ProxyAddr = "127.0.0.1:7890"
+	}
 }
 
 func Load() (*Config, error) {
@@ -234,6 +290,7 @@ func Load() (*Config, error) {
 				cfg := &Config{}
 				if jsonErr := json.Unmarshal(legacyData, cfg); jsonErr == nil {
 					cfg.path = p
+					cfg.applyDefaults()
 					_ = cfg.Save() // Migrate immediately into smartnet path
 					return cfg, nil
 				}
@@ -241,8 +298,10 @@ func Load() (*Config, error) {
 
 			cfg := DefaultConfig()
 			cfg.path = p
-			_ = cfg.Save()
 			return cfg, nil
+		}
+		if os.IsPermission(err) {
+			return nil, fmt.Errorf("permission denied reading %s (try running with sudo): %w", p, err)
 		}
 		return nil, err
 	}
@@ -260,15 +319,7 @@ func Load() (*Config, error) {
 		}
 	}
 
-	if cfg.Profiles == nil {
-		cfg.Profiles = make(map[string]*Profile)
-	}
-	if cfg.ListenAddr == "" {
-		cfg.ListenAddr = "127.0.0.1:53"
-	}
-	if cfg.ProxyAddr == "" {
-		cfg.ProxyAddr = "127.0.0.1:7890"
-	}
+	cfg.applyDefaults()
 	return cfg, nil
 }
 
@@ -291,12 +342,12 @@ func (c *Config) Save() error {
 		return fmt.Errorf("failed to create directory %s: %w", dir, err)
 	}
 
-	// Atomic write: write to temp file, sync, close, then rename
-	tmpPath := p + ".tmp"
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, permFile)
+	// Atomic write: write to unique temp file, sync, close, then rename
+	f, err := os.CreateTemp(dir, ".config-*.tmp")
 	if err != nil {
 		return fmt.Errorf("failed to create temporary config file: %w", err)
 	}
+	tmpPath := f.Name()
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		_ = os.Remove(tmpPath)
@@ -314,6 +365,7 @@ func (c *Config) Save() error {
 	if runtime.GOOS != "windows" {
 		_ = os.Chmod(tmpPath, permFile)
 		_ = os.Chmod(dir, permDir)
+		chownIfUserHome(tmpPath, dir)
 	}
 	if err := os.Rename(tmpPath, p); err != nil {
 		_ = os.Remove(tmpPath)
@@ -325,9 +377,10 @@ func (c *Config) Save() error {
 		if programData := os.Getenv("ProgramData"); programData != "" {
 			pdPath := filepath.Join(programData, "smartnet", "config.json")
 			if !strings.EqualFold(p, pdPath) {
-				_ = os.MkdirAll(filepath.Dir(pdPath), 0700)
-				pdTmp := pdPath + ".tmp"
-				if pf, err := os.OpenFile(pdTmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0600); err == nil {
+				pdDir := filepath.Dir(pdPath)
+				_ = os.MkdirAll(pdDir, 0700)
+				if pf, err := os.CreateTemp(pdDir, ".config-*.tmp"); err == nil {
+					pdTmp := pf.Name()
 					_, _ = pf.Write(data)
 					_ = pf.Sync()
 					_ = pf.Close()
@@ -428,6 +481,9 @@ func (c *Config) AddBypassDomain(name, domain string) error {
 		return fmt.Errorf("profile '%s' not found", name)
 	}
 	d := strings.ToLower(strings.TrimSpace(domain))
+	if d == "" {
+		return fmt.Errorf("domain cannot be empty")
+	}
 	for _, existing := range p.BypassDomains {
 		if strings.EqualFold(existing, d) {
 			return nil

@@ -2,7 +2,10 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -38,14 +41,25 @@ func (b *bufferedConn) CloseWrite() error {
 	if cw, ok := b.Conn.(closeWriter); ok {
 		return cw.CloseWrite()
 	}
-	return nil
+	return b.Conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+}
+
+// DaemonStatus describes the live runtime state reported by the running daemon over local IPC.
+type DaemonStatus struct {
+	Profile      string `json:"profile"`
+	TUNActive    bool   `json:"tun_active"`
+	TUNDevice    string `json:"tun_device,omitempty"`
+	FakeIPActive bool   `json:"fakeip_active"`
+	VPNActive    bool   `json:"vpn_active"`
 }
 
 type Server struct {
-	cfg      *config.Config
-	listener net.Listener
-	stopCh   chan struct{}
-	mu       sync.Mutex
+	cfg            *config.Config
+	listener       net.Listener
+	stopCh         chan struct{}
+	mu             sync.Mutex
+	onShutdown     func()
+	statusProvider func() DaemonStatus
 }
 
 func New(cfg *config.Config) *Server {
@@ -53,6 +67,20 @@ func New(cfg *config.Config) *Server {
 		cfg:    cfg,
 		stopCh: make(chan struct{}),
 	}
+}
+
+// SetShutdownHandler registers a callback invoked when the local /_smartnet/shutdown endpoint is called.
+func (s *Server) SetShutdownHandler(fn func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onShutdown = fn
+}
+
+// SetStatusProvider registers a callback returning live daemon subsystem status for /_smartnet/status.
+func (s *Server) SetStatusProvider(fn func() DaemonStatus) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.statusProvider = fn
 }
 
 func (s *Server) Start() error {
@@ -107,9 +135,14 @@ func (s *Server) Stop() {
 }
 
 // Dial connects to the target address, resolving Fake-IPs to original domains
-// and routing through the upstream proxy if configured.
+// and routing through the upstream proxy or VLESS tunnel if configured.
 func Dial(cfg *config.Config, network, target string) (net.Conn, error) {
-	// If target is in Fake-IP format (e.g. 198.18.0.1:443), restore original domain
+	return DialContext(context.Background(), cfg, network, target)
+}
+
+// DialContext connects to target with context cancellation support.
+func DialContext(ctx context.Context, cfg *config.Config, network, target string) (net.Conn, error) {
+	// If target is in Fake-IP format (e.g. 198.18.0.2:443), restore original domain
 	host, port, err := net.SplitHostPort(target)
 	if err == nil {
 		if ip := net.ParseIP(host); ip != nil && fakeip.DefaultPool.IsFakeIP(ip) {
@@ -127,7 +160,7 @@ func Dial(cfg *config.Config, network, target string) (net.Conn, error) {
 			// If VPN mode is active and VLESS is configured, tunnel through VLESS-Reality!
 			if active.VPN && active.VLESS != nil {
 				d := vless.NewDialerWithBootstrap(active.VLESS, active.Bootstrap)
-				return d.Dial(network, target)
+				return d.DialContext(ctx, network, target)
 			}
 
 			// If proxy upstream is configured, route through SOCKS5
@@ -136,6 +169,9 @@ func Dial(cfg *config.Config, network, target string) (net.Conn, error) {
 				if err == nil {
 					dialer, err := proxy.FromURL(u, proxy.Direct)
 					if err == nil {
+						if cd, ok := dialer.(proxy.ContextDialer); ok {
+							return cd.DialContext(ctx, "tcp", target)
+						}
 						return dialer.Dial("tcp", target)
 					}
 				}
@@ -147,14 +183,26 @@ func Dial(cfg *config.Config, network, target string) (net.Conn, error) {
 		Timeout:   5 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
-	return d.Dial(network, target)
+	return d.DialContext(ctx, network, target)
 }
 
 func (s *Server) dial(target string) (net.Conn, error) {
 	return Dial(s.cfg, "tcp", target)
 }
 
+func ensureHostPort(target, defaultPort string) string {
+	if target == "" {
+		return ""
+	}
+	if _, _, err := net.SplitHostPort(target); err == nil {
+		return target
+	}
+	host := strings.TrimPrefix(strings.TrimSuffix(target, "]"), "[")
+	return net.JoinHostPort(host, defaultPort)
+}
+
 func (s *Server) handleConnection(rawConn net.Conn) {
+	_ = rawConn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	br := bufio.NewReader(rawConn)
 	firstByte, err := br.Peek(1)
 	if err != nil {
@@ -186,6 +234,12 @@ func (s *Server) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 
 	methods := make([]byte, nMethods)
 	if _, err := io.ReadFull(br, methods); err != nil {
+		_ = conn.Close()
+		return
+	}
+
+	if !bytes.Contains(methods, []byte{0x00}) {
+		_, _ = conn.Write([]byte{0x05, 0xFF})
 		_ = conn.Close()
 		return
 	}
@@ -265,6 +319,7 @@ func (s *Server) handleSOCKS5(conn net.Conn, br *bufio.Reader) {
 		return
 	}
 
+	_ = conn.SetReadDeadline(time.Time{})
 	clientConn := &bufferedConn{r: br, Conn: conn}
 	pipe(clientConn, destConn)
 }
@@ -276,8 +331,8 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	// Internal control endpoints for daemon management (protected against browser CSRF)
-	if strings.HasPrefix(req.URL.Path, "/_smartnet/") {
+	// Internal control endpoints for daemon management (only origin-form requests without a target Host)
+	if req.URL.Host == "" && strings.HasPrefix(req.URL.Path, "/_smartnet/") {
 		// Enforce local CLI header and reject any browser cross-origin requests
 		if req.Header.Get("X-SmartNet-Local") != "1" || req.Header.Get("Origin") != "" || req.Header.Get("Referer") != "" {
 			_, _ = conn.Write([]byte("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"))
@@ -293,10 +348,44 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader) {
 			_ = conn.Close()
 			return
 		case "/_smartnet/fakeip/clear":
+			if req.Method != http.MethodPost {
+				_, _ = conn.Write([]byte("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n"))
+				_ = conn.Close()
+				return
+			}
 			fakeip.DefaultPool.Clear()
 			resp := `{"status":"ok"}`
 			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(resp)) + "\r\nConnection: close\r\n\r\n" + resp))
 			_ = conn.Close()
+			return
+		case "/_smartnet/status":
+			s.mu.Lock()
+			provider := s.statusProvider
+			s.mu.Unlock()
+			var st DaemonStatus
+			if provider != nil {
+				st = provider()
+			}
+			payload, _ := json.Marshal(st)
+			resp := string(payload)
+			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(resp)) + "\r\nConnection: close\r\n\r\n" + resp))
+			_ = conn.Close()
+			return
+		case "/_smartnet/shutdown":
+			if req.Method != http.MethodPost {
+				_, _ = conn.Write([]byte("HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n"))
+				_ = conn.Close()
+				return
+			}
+			resp := `{"status":"shutting_down"}`
+			_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + strconv.Itoa(len(resp)) + "\r\nConnection: close\r\n\r\n" + resp))
+			_ = conn.Close()
+			s.mu.Lock()
+			fn := s.onShutdown
+			s.mu.Unlock()
+			if fn != nil {
+				go fn()
+			}
 			return
 		default:
 			_, _ = conn.Write([]byte("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n"))
@@ -306,10 +395,7 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader) {
 	}
 
 	if req.Method == http.MethodConnect {
-		target := req.Host
-		if !strings.Contains(target, ":") {
-			target += ":443"
-		}
+		target := ensureHostPort(req.Host, "443")
 
 		destConn, err := s.dial(target)
 		if err != nil {
@@ -324,6 +410,7 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader) {
 			return
 		}
 
+		_ = conn.SetReadDeadline(time.Time{})
 		clientConn := &bufferedConn{r: br, Conn: conn}
 		pipe(clientConn, destConn)
 		return
@@ -334,9 +421,7 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader) {
 	if target == "" {
 		target = req.Host
 	}
-	if !strings.Contains(target, ":") {
-		target += ":80"
-	}
+	target = ensureHostPort(target, "80")
 
 	destConn, err := s.dial(target)
 	if err != nil {
@@ -345,7 +430,20 @@ func (s *Server) handleHTTP(conn net.Conn, br *bufio.Reader) {
 		return
 	}
 
-	_ = req.Write(destConn)
+	// Strip hop-by-hop proxy headers and force close so HTTP/1.1 keep-alive doesn't misroute subsequent requests
+	for _, h := range []string{"Proxy-Connection", "Proxy-Authorization", "Proxy-Authenticate", "Keep-Alive", "TE", "Trailers", "Upgrade"} {
+		req.Header.Del(h)
+	}
+	req.Header.Set("Connection", "close")
+	req.Close = true
+
+	if err := req.Write(destConn); err != nil {
+		_, _ = conn.Write([]byte("HTTP/1.1 502 Bad Gateway\r\n\r\n"))
+		_ = destConn.Close()
+		_ = conn.Close()
+		return
+	}
+	_ = conn.SetReadDeadline(time.Time{})
 	clientConn := &bufferedConn{r: br, Conn: conn}
 	pipe(clientConn, destConn)
 }
@@ -354,20 +452,25 @@ func pipe(c1, c2 net.Conn) {
 	var wg sync.WaitGroup
 	wg.Add(2)
 
+	halfClose := func(c net.Conn) {
+		if cw, ok := c.(closeWriter); ok {
+			if err := cw.CloseWrite(); err == nil {
+				return
+			}
+		}
+		_ = c.SetReadDeadline(time.Now().Add(30 * time.Second))
+	}
+
 	go func() {
 		defer wg.Done()
 		_, _ = io.Copy(c2, c1)
-		if cw, ok := c2.(closeWriter); ok {
-			_ = cw.CloseWrite()
-		}
+		halfClose(c2)
 	}()
 
 	go func() {
 		defer wg.Done()
 		_, _ = io.Copy(c1, c2)
-		if cw, ok := c1.(closeWriter); ok {
-			_ = cw.CloseWrite()
-		}
+		halfClose(c1)
 	}()
 
 	wg.Wait()
@@ -386,4 +489,58 @@ func IsListening(addr string) bool {
 		return true
 	}
 	return false
+}
+
+// RequestDaemonShutdown asks the running daemon over local IPC to perform a graceful shutdown.
+func RequestDaemonShutdown(proxyAddr string) error {
+	if proxyAddr == "" {
+		proxyAddr = "127.0.0.1:7890"
+	}
+	client := &http.Client{
+		Timeout:   800 * time.Millisecond,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	req, err := http.NewRequest(http.MethodPost, "http://"+proxyAddr+"/_smartnet/shutdown", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-SmartNet-Local", "1")
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("daemon shutdown returned HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
+// QueryDaemonStatus fetches live subsystem status from the running daemon via local IPC.
+func QueryDaemonStatus(proxyAddr string) (*DaemonStatus, error) {
+	if proxyAddr == "" {
+		proxyAddr = "127.0.0.1:7890"
+	}
+	client := &http.Client{
+		Timeout:   800 * time.Millisecond,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	req, err := http.NewRequest(http.MethodGet, "http://"+proxyAddr+"/_smartnet/status", nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-SmartNet-Local", "1")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("daemon status returned HTTP %d", resp.StatusCode)
+	}
+	var st DaemonStatus
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		return nil, err
+	}
+	return &st, nil
 }

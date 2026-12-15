@@ -22,7 +22,8 @@ import (
 )
 
 func TestParseURL(t *testing.T) {
-	raw := "vless://a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d@vpn.example.com:8443?encryption=none&security=reality&sni=gateway.icloud.com&pbk=fakePubkey123&sid=1234abcd#Germany"
+	validPBK := "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI"
+	raw := "vless://a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d@vpn.example.com:8443?encryption=none&security=reality&sni=gateway.icloud.com&pbk=" + validPBK + "&sid=1234abcd#Germany"
 	cfg, err := ParseURL(raw)
 	if err != nil {
 		t.Fatalf("ParseURL failed: %v", err)
@@ -40,23 +41,41 @@ func TestParseURL(t *testing.T) {
 	if cfg.ServerName != "gateway.icloud.com" {
 		t.Errorf("Expected SNI gateway.icloud.com, got %s", cfg.ServerName)
 	}
-	if cfg.PublicKey != "fakePubkey123" {
-		t.Errorf("Expected pbk fakePubkey123, got %s", cfg.PublicKey)
+	if cfg.PublicKey != validPBK {
+		t.Errorf("Expected pbk %s, got %s", validPBK, cfg.PublicKey)
 	}
 	if cfg.ShortID != "1234abcd" {
 		t.Errorf("Expected sid 1234abcd, got %s", cfg.ShortID)
 	}
 
 	// Unsupported flow should be explicitly rejected
-	visionURL := "vless://a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d@vpn.example.com:8443?security=reality&sni=gateway.icloud.com&pbk=fakePubkey123&flow=xtls-rprx-vision"
+	visionURL := "vless://a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d@vpn.example.com:8443?security=reality&sni=gateway.icloud.com&pbk=" + validPBK + "&flow=xtls-rprx-vision"
 	if _, err := ParseURL(visionURL); err == nil {
 		t.Error("Expected error for unsupported flow xtls-rprx-vision")
 	}
 
 	// Overlong short_id (> 16 hex chars) should be rejected
-	longSidURL := "vless://a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d@vpn.example.com:8443?security=reality&sni=gateway.icloud.com&pbk=fakePubkey123&sid=1234567890abcdef12"
+	longSidURL := "vless://a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d@vpn.example.com:8443?security=reality&sni=gateway.icloud.com&pbk=" + validPBK + "&sid=1234567890abcdef12"
 	if _, err := ParseURL(longSidURL); err == nil {
 		t.Error("Expected error for overlong short_id > 16 hex chars")
+	}
+
+	// Non-hex short_id should be rejected
+	badSidURL := "vless://a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d@vpn.example.com:8443?security=reality&sni=gateway.icloud.com&pbk=" + validPBK + "&sid=zzzz"
+	if _, err := ParseURL(badSidURL); err == nil {
+		t.Error("Expected error for non-hex short_id")
+	}
+
+	// Invalid Reality public key (wrong length / invalid base64) should be rejected
+	badPbkURL := "vless://a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d@vpn.example.com:8443?security=reality&sni=gateway.icloud.com&pbk=tooShort"
+	if _, err := ParseURL(badPbkURL); err == nil {
+		t.Error("Expected error for invalid Reality public key")
+	}
+
+	// Invalid UUID should be rejected
+	badUUIDURL := "vless://not-a-valid-uuid@vpn.example.com:8443?security=reality&pbk=" + validPBK
+	if _, err := ParseURL(badUUIDURL); err == nil {
+		t.Error("Expected error for invalid UUID")
 	}
 
 	// Invalid URLs
@@ -479,5 +498,36 @@ func TestDialerRejectsFakeIPServer(t *testing.T) {
 	_, err := dialer.Dial("tcp", "example.com:443")
 	if err == nil {
 		t.Fatal("expected Dialer to refuse dialing a Fake-IP VLESS server")
+	}
+}
+
+func TestVLESSUDPShortBufferPreservesDatagramBoundary(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	vConn := &vlessConn{
+		Conn:  clientConn,
+		isUDP: true,
+	}
+
+	go func() {
+		_, _ = serverConn.Write([]byte{0x00, 0x00}) // VLESS response header
+		// Frame 1: 6 bytes "abcdef"
+		_, _ = serverConn.Write([]byte{0x00, 0x06, 'a', 'b', 'c', 'd', 'e', 'f'})
+		// Frame 2: 2 bytes "xy"
+		_, _ = serverConn.Write([]byte{0x00, 0x02, 'x', 'y'})
+	}()
+
+	smallBuf := make([]byte, 3)
+	n1, err1 := vConn.Read(smallBuf)
+	if n1 != 3 || err1 != io.ErrShortBuffer || string(smallBuf) != "abc" {
+		t.Fatalf("first read = (%d, %v, %q); want (3, io.ErrShortBuffer, 'abc')", n1, err1, string(smallBuf[:n1]))
+	}
+
+	nextBuf := make([]byte, 10)
+	n2, err2 := vConn.Read(nextBuf)
+	if err2 != nil || n2 != 2 || string(nextBuf[:n2]) != "xy" {
+		t.Fatalf("second read = (%d, %v, %q); want (2, nil, 'xy') without leaking trailing bytes from frame 1", n2, err2, string(nextBuf[:n2]))
 	}
 }

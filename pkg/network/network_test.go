@@ -1,6 +1,8 @@
 package network
 
 import (
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -90,6 +92,70 @@ func TestEscapePowerShellString(t *testing.T) {
 		if got != tt.expected {
 			t.Errorf("escapePowerShellString(%q) = %q; want %q", tt.input, got, tt.expected)
 		}
+	}
+}
+
+func TestGetPhysicalGatewayCaching(t *testing.T) {
+	gatewayCacheMu.Lock()
+	origFetcher := gatewayFetcher
+	origVal := gatewayCachedVal
+	origAt := gatewayCachedAt
+	origInit := gatewayCacheInit
+	gatewayCacheInit = false
+	gatewayCacheMu.Unlock()
+
+	defer func() {
+		gatewayCacheMu.Lock()
+		gatewayFetcher = origFetcher
+		gatewayCachedVal = origVal
+		gatewayCachedAt = origAt
+		gatewayCacheInit = origInit
+		gatewayCacheMu.Unlock()
+	}()
+
+	var calls atomic.Int32
+	gatewayCacheMu.Lock()
+	gatewayFetcher = func() string {
+		calls.Add(1)
+		return "192.168.1.1"
+	}
+	gatewayCacheMu.Unlock()
+
+	for i := 0; i < 10; i++ {
+		if got := GetPhysicalGateway(); got != "192.168.1.1" {
+			t.Fatalf("expected cached gateway 192.168.1.1, got %q", got)
+		}
+	}
+
+	if gotCalls := calls.Load(); gotCalls != 1 {
+		t.Fatalf("expected gatewayFetcher to be called once within TTL, got %d", gotCalls)
+	}
+}
+
+func TestBuildWindowsSetDNSCommand(t *testing.T) {
+	cmd := buildWindowsSetDNSCommand("Wi-Fi", "127.0.0.1", "")
+	if !strings.Contains(cmd, "'127.0.0.1'") || !strings.Contains(cmd, "'::1'") {
+		t.Fatalf("expected both 127.0.0.1 and ::1 in Windows DNS command, got: %s", cmd)
+	}
+	if strings.Contains(cmd, "ResetServerAddresses") {
+		t.Fatalf("must not reset IPv6 DNS to ISP DHCPv6 when enabling SmartNet, got: %s", cmd)
+	}
+
+	escaped := buildWindowsSetDNSCommand("Timur's Wi-Fi", "127.0.0.1", "")
+	if !strings.Contains(escaped, "Timur''s Wi-Fi") {
+		t.Fatalf("expected single quotes in interface alias to be escaped, got: %s", escaped)
+	}
+}
+
+func TestResolvConfHasLocalDNS(t *testing.T) {
+	if resolvConfHasLocalDNS("# nameserver 127.0.0.1\nnameserver 8.8.8.8\n") {
+		t.Error("commented nameserver 127.0.0.1 must not match")
+	}
+	if resolvConfHasLocalDNS("nameserver 127.0.0.10\n") {
+		t.Error("nameserver 127.0.0.10 must not match 127.0.0.1")
+	}
+	if !resolvConfHasLocalDNS("# comment\nnameserver 127.0.0.1\n") {
+		t.Error("exact nameserver 127.0.0.1 should match")
 	}
 }
 

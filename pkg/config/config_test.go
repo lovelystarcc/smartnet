@@ -220,3 +220,72 @@ func TestGetLogPath(t *testing.T) {
 	}
 }
 
+func TestExtractHomeOwnerUser(t *testing.T) {
+	tests := []struct {
+		path string
+		want string
+	}{
+		{filepath.Join("/Users", "alice", ".config", "smartnet", "config.json"), "alice"},
+		{filepath.Join("/home", "bob", ".config", "smartnet", "config.json"), "bob"},
+		{filepath.Join("/Users", "Shared", "smartnet", "config.json"), ""},
+		{filepath.Join("/etc", "smartnet", "config.json"), ""},
+		{"config.json", ""},
+	}
+	for _, tc := range tests {
+		if got := extractHomeOwnerUser(tc.path); got != tc.want {
+			t.Errorf("extractHomeOwnerUser(%q) = %q; want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
+func TestLegacyMigrationPopulatesDefaults(t *testing.T) {
+	tmpDir := t.TempDir()
+	newPath := filepath.Join(tmpDir, "smartnet", "config.json")
+	legacyPath := filepath.Join(tmpDir, "smartdns", "config.json")
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	legacyJSON := `{"active_profile":"p1","profiles":{"p1":{"name":"p1","upstream":"https://dns.example/dns-query"}}}`
+	if err := os.WriteFile(legacyPath, []byte(legacyJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Point SMARTNET_CONFIG to non-existent newPath, and SMARTDNS_CONFIG to legacyPath?
+	// Note: GetConfigPath checks SMARTNET_CONFIG first, getLegacyConfigPath checks SMARTDNS_CONFIG.
+	t.Setenv("SMARTNET_CONFIG", newPath)
+	t.Setenv("SMARTDNS_CONFIG", legacyPath)
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load migration failed: %v", err)
+	}
+	if cfg.ListenAddr != "127.0.0.1:53" {
+		t.Errorf("expected default ListenAddr 127.0.0.1:53, got %q", cfg.ListenAddr)
+	}
+	if cfg.ProxyAddr != "127.0.0.1:7890" {
+		t.Errorf("expected default ProxyAddr 127.0.0.1:7890, got %q", cfg.ProxyAddr)
+	}
+	if _, err := os.Stat(newPath); err != nil {
+		t.Errorf("expected migrated config at %s: %v", newPath, err)
+	}
+}
+
+func TestLoadMissingDoesNotCreateFile(t *testing.T) {
+	tmpDir := t.TempDir()
+	missingPath := filepath.Join(tmpDir, "missing", "config.json")
+	t.Setenv("SMARTNET_CONFIG", missingPath)
+	t.Setenv("SMARTDNS_CONFIG", filepath.Join(tmpDir, "nonexistent-legacy.json"))
+
+	cfg, err := Load()
+	if err != nil {
+		t.Fatalf("Load() failed: %v", err)
+	}
+	if cfg.GetPath() != missingPath {
+		t.Errorf("expected cfg path %q, got %q", missingPath, cfg.GetPath())
+	}
+	if _, statErr := os.Stat(missingPath); !os.IsNotExist(statErr) {
+		t.Fatalf("Load() must not create %s on disk as a side effect", missingPath)
+	}
+}
+

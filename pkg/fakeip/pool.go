@@ -59,7 +59,8 @@ func cleanDomain(domain string) string {
 	return strings.ToLower(strings.TrimSuffix(domain, "."))
 }
 
-// IsFakeIP checks if the given IP belongs to the 198.18.0.0/15 Fake-IP range (excluding the adapter IP 198.18.0.1)
+// IsFakeIP checks if the given IP belongs to the 198.18.0.0/15 Fake-IP range
+// (excluding network 198.18.0.0, adapter IP 198.18.0.1, and broadcast 198.19.255.255).
 func (p *Pool) IsFakeIP(ip net.IP) bool {
 	if ip == nil {
 		return false
@@ -68,10 +69,8 @@ func (p *Pool) IsFakeIP(ip net.IP) bool {
 	if v4 == nil {
 		return false
 	}
-	if v4[0] == 198 && v4[1] == 18 && v4[2] == 0 && v4[3] == 1 {
-		return false // Reserved adapter interface IP
-	}
-	return fakeIPNet.Contains(v4)
+	n := binary.BigEndian.Uint32(v4)
+	return n >= fakeIPStartUint && n <= fakeIPEndUint
 }
 
 // Allocate assigns or retrieves a Fake-IP for the given domain
@@ -158,7 +157,10 @@ func QueryDaemonStats(proxyAddr string) (int, int, error) {
 	if proxyAddr == "" {
 		proxyAddr = "127.0.0.1:7890"
 	}
-	client := &http.Client{Timeout: 800 * time.Millisecond}
+	client := &http.Client{
+		Timeout:   800 * time.Millisecond,
+		Transport: &http.Transport{Proxy: nil},
+	}
 	req, err := http.NewRequest(http.MethodGet, "http://"+proxyAddr+"/_smartnet/fakeip/stats", nil)
 	if err != nil {
 		return 0, 0, err
@@ -188,7 +190,10 @@ func ClearDaemon(proxyAddr string) error {
 	if proxyAddr == "" {
 		proxyAddr = "127.0.0.1:7890"
 	}
-	client := &http.Client{Timeout: 800 * time.Millisecond}
+	client := &http.Client{
+		Timeout:   800 * time.Millisecond,
+		Transport: &http.Transport{Proxy: nil},
+	}
 	req, err := http.NewRequest(http.MethodPost, "http://"+proxyAddr+"/_smartnet/fakeip/clear", nil)
 	if err != nil {
 		return err

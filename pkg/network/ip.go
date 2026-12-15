@@ -24,7 +24,8 @@ func (p *PublicIPInfo) String() string {
 	return p.IP
 }
 
-// GetPublicIP returns the public egress IP and location code with a strict 1.5s timeout
+// GetPublicIP returns the public egress IP and location code with a strict 1.5s timeout.
+// Queries domain-based trace first so Fake-IP TUN VPN egress is reflected accurately.
 func GetPublicIP() (*PublicIPInfo, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	defer cancel()
@@ -33,40 +34,63 @@ func GetPublicIP() (*PublicIPInfo, error) {
 		Timeout: 1500 * time.Millisecond,
 	}
 
-	// 1. Try Cloudflare trace (fast, includes country)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://1.1.1.1/cdn-cgi/trace", nil)
-	if err == nil {
-		req.Header.Set("User-Agent", "smartnet")
-		if resp, err := client.Do(req); err == nil && resp.StatusCode == http.StatusOK {
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			lines := strings.Split(string(body), "\n")
-			var ip, loc string
-			for _, line := range lines {
-				if strings.HasPrefix(line, "ip=") {
-					ip = strings.TrimSpace(strings.TrimPrefix(line, "ip="))
-				} else if strings.HasPrefix(line, "loc=") {
-					loc = strings.TrimSpace(strings.TrimPrefix(line, "loc="))
-				}
+	parseTrace := func(body []byte) *PublicIPInfo {
+		lines := strings.Split(string(body), "\n")
+		var ip, loc string
+		for _, line := range lines {
+			if strings.HasPrefix(line, "ip=") {
+				ip = strings.TrimSpace(strings.TrimPrefix(line, "ip="))
+			} else if strings.HasPrefix(line, "loc=") {
+				loc = strings.TrimSpace(strings.TrimPrefix(line, "loc="))
 			}
-			if ip != "" {
-				return &PublicIPInfo{IP: ip, Country: loc}, nil
+		}
+		if ip != "" {
+			return &PublicIPInfo{IP: ip, Country: loc}
+		}
+		return nil
+	}
+
+	fetchTrace := func(traceURL string) *PublicIPInfo {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, traceURL, nil)
+		if err != nil {
+			return nil
+		}
+		req.Header.Set("User-Agent", "smartnet")
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return parseTrace(body)
+	}
+
+	// 1. Domain-based Cloudflare trace (goes through SmartNet DNS / Fake-IP TUN / VPN when active)
+	if info := fetchTrace("https://cloudflare.com/cdn-cgi/trace"); info != nil {
+		return info, nil
+	}
+
+	// 2. Fallback to ipify.org
+	if req2, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.ipify.org", nil); err == nil {
+		req2.Header.Set("User-Agent", "smartnet")
+		if resp, err := client.Do(req2); err == nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
+			status := resp.StatusCode
+			_ = resp.Body.Close()
+			if status == http.StatusOK {
+				if ip := strings.TrimSpace(string(body)); ip != "" {
+					return &PublicIPInfo{IP: ip}, nil
+				}
 			}
 		}
 	}
 
-	// 2. Fallback to ipify.org
-	req2, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://api.ipify.org", nil)
-	if err == nil {
-		req2.Header.Set("User-Agent", "smartnet")
-		if resp, err := client.Do(req2); err == nil && resp.StatusCode == http.StatusOK {
-			defer resp.Body.Close()
-			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64))
-			ip := strings.TrimSpace(string(body))
-			if ip != "" {
-				return &PublicIPInfo{IP: ip}, nil
-			}
-		}
+	// 3. Direct IP Cloudflare trace fallback
+	if info := fetchTrace("https://1.1.1.1/cdn-cgi/trace"); info != nil {
+		return info, nil
 	}
 
 	return nil, fmt.Errorf("unable to determine public IP")

@@ -16,8 +16,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -36,7 +38,20 @@ import (
 	"github.com/miekg/dns"
 )
 
-const Version = "2.2.1"
+const Version = "2.2.2"
+
+func saveConfigOrExit(cfg *config.Config) {
+	if err := cfg.Save(); err != nil {
+		fmt.Printf("%sFailed to save config: %v%s\n", tester.Red, err, tester.Reset)
+		os.Exit(1)
+	}
+}
+
+func restartServiceWarn() {
+	if err := service.Restart(); err != nil {
+		fmt.Printf("%sWarning: failed to reload background service: %v%s\n", tester.Yellow, err, tester.Reset)
+	}
+}
 
 func printHelp() {
 	fmt.Printf(`%sSmartNet CLI v%s%s — DNS, VLESS-Reality VPN & Transparent TUN Proxy
@@ -284,8 +299,8 @@ func handleOnWithArgs(args []string) {
 		}
 	}
 	if profileChanged {
-		_ = cfg.Save()
-		_ = service.Restart()
+		saveConfigOrExit(cfg)
+		restartServiceWarn()
 	}
 
 	iface, err := network.ActiveInterface()
@@ -305,8 +320,8 @@ func handleOnWithArgs(args []string) {
 			active.VPN = true
 			active.TUN = true
 			active.FakeIP = true
-			_ = cfg.Save()
-			_ = service.Restart()
+			saveConfigOrExit(cfg)
+			restartServiceWarn()
 		} else {
 			fmt.Printf("%sNo VLESS configuration found for profile '%s'. Skipping VPN activation.%s\n", tester.Yellow, active.Name, tester.Reset)
 		}
@@ -351,9 +366,10 @@ func handleOff() {
 			active.VPN = false
 			active.TUN = false
 			active.FakeIP = false
+			_ = fakeip.ClearDaemon(cfg.ProxyAddr)
 			fakeip.DefaultPool.Clear()
-			_ = cfg.Save()
-			_ = service.Restart()
+			saveConfigOrExit(cfg)
+			restartServiceWarn()
 		}
 	}
 	network.FlushDNSCache()
@@ -462,21 +478,33 @@ func handleStatus() {
 	}
 	fmt.Printf(" Split DNS Engine                : %s● Active%s (Direct bypass: %s)\n", tester.Green, tester.Reset, bypassSummary)
 
+	daemonStatus, daemonStatusErr := proxy.QueryDaemonStatus(cfg.ProxyAddr)
+
 	// 6. Fake-IP Engine
 	fakeIPStr := fmt.Sprintf("%s● Inactive%s (enable with 'smartnet fakeip on')", tester.Yellow, tester.Reset)
 	if active != nil && active.FakeIP {
-		alloc, _, err := fakeip.QueryDaemonStats(cfg.ProxyAddr)
-		if err != nil {
-			alloc, _ = fakeip.DefaultPool.Stats()
+		if daemonStatusErr == nil && !daemonStatus.FakeIPActive {
+			fakeIPStr = fmt.Sprintf("%s● Inactive in daemon%s (configured on; check 'smartnet log')", tester.Yellow, tester.Reset)
+		} else {
+			alloc, _, err := fakeip.QueryDaemonStats(cfg.ProxyAddr)
+			if err != nil {
+				alloc, _ = fakeip.DefaultPool.Stats()
+			}
+			fakeIPStr = fmt.Sprintf("%s● Active%s (%d IPs allocated in 198.18.0.0/15)", tester.Green, tester.Reset, alloc)
 		}
-		fakeIPStr = fmt.Sprintf("%s● Active%s (%d IPs allocated in 198.18.0.0/15)", tester.Green, tester.Reset, alloc)
 	}
 	fmt.Printf(" Fake-IP Engine (198.18.0.0/15)  : %s\n", fakeIPStr)
 
 	// 7. Virtual TUN Adapter
 	tunStr := fmt.Sprintf("%s● Inactive%s (enable with 'smartnet tun on')", tester.Yellow, tester.Reset)
 	if active != nil && active.TUN {
-		tunStr = fmt.Sprintf("%s● Active%s (198.18.0.0/15 -> userspace netstack)", tester.Green, tester.Reset)
+		if daemonStatusErr == nil && !daemonStatus.TUNActive {
+			tunStr = fmt.Sprintf("%s● Inactive in daemon%s (failed to start; check 'smartnet log')", tester.Red, tester.Reset)
+		} else if daemonStatusErr == nil && daemonStatus.TUNDevice != "" {
+			tunStr = fmt.Sprintf("%s● Active%s (%s: 198.18.0.0/15 -> userspace netstack)", tester.Green, tester.Reset, daemonStatus.TUNDevice)
+		} else {
+			tunStr = fmt.Sprintf("%s● Active%s (198.18.0.0/15 -> userspace netstack)", tester.Green, tester.Reset)
+		}
 	}
 	fmt.Printf(" Virtual TUN Adapter             : %s\n", tunStr)
 
@@ -572,7 +600,14 @@ func handleList() {
 	fmt.Printf("\n%sDNS Profile List:%s\n", tester.Bold, tester.Reset)
 	fmt.Println(tester.Dim + "─────────────────────────────────────────────────────────────────" + tester.Reset)
 
-	for name, p := range cfg.Profiles {
+	names := make([]string, 0, len(cfg.Profiles))
+	for name := range cfg.Profiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		p := cfg.Profiles[name]
 		indicator := "  "
 		nameColor := tester.Reset
 		if name == cfg.ActiveProfile {
@@ -732,7 +767,7 @@ Example:
 		Desc:     "Custom DNS server",
 	})
 	_ = cfg.SetActive(profileName)
-	_ = cfg.Save()
+	saveConfigOrExit(cfg)
 	fmt.Printf(" [1/4] Profile '%s' configured (%s)\n", profileName, upstream)
 
 	// Install service
@@ -831,16 +866,130 @@ func handleService() {
 		} else {
 			fmt.Printf("%s● Service stopped%s\n", tester.Red, tester.Reset)
 		}
+	default:
+		fmt.Printf("%sUnknown service action: %s%s (use: install, uninstall, start, stop, restart, status)\n", tester.Red, action, tester.Reset)
+		os.Exit(1)
+	}
+}
+
+const defaultLogMaxBytes = 5 * 1024 * 1024
+
+type rotatingLogWriter struct {
+	mu       sync.Mutex
+	path     string
+	maxBytes int64
+	file     *os.File
+	size     int64
+}
+
+func newRotatingLogWriter(path string, maxBytes int64) (*rotatingLogWriter, error) {
+	if maxBytes <= 0 {
+		maxBytes = defaultLogMaxBytes
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return nil, err
+	}
+	var sz int64
+	if fi, err := f.Stat(); err == nil {
+		sz = fi.Size()
+	}
+	return &rotatingLogWriter{
+		path:     path,
+		maxBytes: maxBytes,
+		file:     f,
+		size:     sz,
+	}, nil
+}
+
+func (w *rotatingLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.file == nil {
+		return 0, os.ErrClosed
+	}
+	if w.size+int64(len(p)) > w.maxBytes && w.size > 0 {
+		_ = w.file.Close()
+		_ = os.Rename(w.path, w.path+".1")
+		f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
+		if err != nil {
+			w.file = nil
+			return 0, err
+		}
+		w.file = f
+		w.size = 0
+	}
+	n, err := w.file.Write(p)
+	w.size += int64(n)
+	return n, err
+}
+
+func (w *rotatingLogWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.file == nil {
+		return nil
+	}
+	err := w.file.Close()
+	w.file = nil
+	return err
+}
+
+func initTUNStack(cfg *config.Config, phase string) *tun.Stack {
+	active := cfg.GetActive()
+	if active == nil {
+		return nil
+	}
+	if active.TUN {
+		ts, err := tun.NewStack(cfg)
+		if err != nil {
+			log.Printf("[smartnet] Error: Failed to create TUN adapter%s: %v. Disabling Fake-IP to prevent traffic blackholing.", phase, err)
+			active.FakeIP = false
+			active.TUN = false
+			return nil
+		}
+		if err := ts.Start(); err != nil {
+			log.Printf("[smartnet] Error: Failed to start TUN stack%s: %v. Disabling Fake-IP to prevent traffic blackholing.", phase, err)
+			active.FakeIP = false
+			active.TUN = false
+			return nil
+		}
+		log.Printf("[smartnet] TUN adapter '%s' active%s (198.18.0.0/15 -> userspace netstack)", ts.DeviceName(), phase)
+		return ts
+	}
+	if active.FakeIP {
+		log.Printf("[smartnet] Warning: FakeIP is enabled without TUN adapter; disabling FakeIP to prevent traffic blackholing.")
+		active.FakeIP = false
+	}
+	return nil
+}
+
+func makeDaemonStatusProvider(cfg *config.Config, tunStack *tun.Stack) func() proxy.DaemonStatus {
+	return func() proxy.DaemonStatus {
+		active := cfg.GetActive()
+		st := proxy.DaemonStatus{
+			TUNActive: tunStack != nil,
+		}
+		if tunStack != nil {
+			st.TUNDevice = tunStack.DeviceName()
+		}
+		if active != nil {
+			st.Profile = active.Name
+			st.FakeIPActive = active.FakeIP
+			st.VPNActive = active.VPN
+		}
+		return st
 	}
 }
 
 func handleDaemon() {
-	// Configure daemon logging to both file and stderr
+	// Configure daemon logging to both rotating log file and stderr
 	logPath := config.GetLogPath()
 	_ = os.MkdirAll(filepath.Dir(logPath), 0755)
-	if logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644); err == nil {
-		defer logFile.Close()
-		log.SetOutput(io.MultiWriter(os.Stderr, logFile))
+	if logWriter, err := newRotatingLogWriter(logPath, defaultLogMaxBytes); err == nil {
+		defer logWriter.Close()
+		log.SetOutput(io.MultiWriter(os.Stderr, logWriter))
 	}
 
 	// Emergency watchdog on panic: revert DNS to DHCP if port 53 was broken
@@ -867,25 +1016,7 @@ func handleDaemon() {
 
 	log.Printf("[smartnet] Starting server (profile: %s, upstream: %s)", active.Name, active.Upstream)
 
-	var tunStack *tun.Stack
-	if active.TUN {
-		ts, err := tun.NewStack(cfg)
-		if err != nil {
-			log.Printf("[smartnet] Error: Failed to create TUN adapter: %v. Disabling Fake-IP to prevent traffic blackholing.", err)
-			active.FakeIP = false
-			active.TUN = false
-		} else if err := ts.Start(); err != nil {
-			log.Printf("[smartnet] Error: Failed to start TUN stack: %v. Disabling Fake-IP to prevent traffic blackholing.", err)
-			active.FakeIP = false
-			active.TUN = false
-		} else {
-			tunStack = ts
-			log.Printf("[smartnet] TUN adapter '%s' active (198.18.0.0/15 -> userspace netstack)", tunStack.DeviceName())
-		}
-	} else if active.FakeIP {
-		log.Printf("[smartnet] Warning: FakeIP is enabled without TUN adapter; disabling FakeIP to prevent traffic blackholing.")
-		active.FakeIP = false
-	}
+	tunStack := initTUNStack(cfg, "")
 
 	srv := resolver.New(cfg)
 	if err := srv.Start(); err != nil {
@@ -901,13 +1032,22 @@ func handleDaemon() {
 		log.Fatalf("Aborting daemon due to startup failure: %v", err)
 	}
 
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+
+	shutdownHandler := func() {
+		select {
+		case sigCh <- syscall.SIGTERM:
+		default:
+		}
+	}
+
 	proxySrv := proxy.New(cfg)
+	proxySrv.SetShutdownHandler(shutdownHandler)
+	proxySrv.SetStatusProvider(makeDaemonStatusProvider(cfg, tunStack))
 	if err := proxySrv.Start(); err != nil {
 		log.Printf("[smartnet] Warning: Failed to start proxy bridge: %v", err)
 	}
-
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
 
 	for sig := range sigCh {
 		if sig == syscall.SIGHUP {
@@ -922,27 +1062,12 @@ func handleDaemon() {
 					tunStack = nil
 				}
 
-				newActive := cfg.GetActive()
-				if newActive != nil && newActive.TUN {
-					ts, err := tun.NewStack(cfg)
-					if err != nil {
-						log.Printf("[smartnet] Error: Failed to create TUN adapter on reload: %v. Disabling Fake-IP to prevent traffic blackholing.", err)
-						newActive.FakeIP = false
-						newActive.TUN = false
-					} else if err := ts.Start(); err != nil {
-						log.Printf("[smartnet] Error: Failed to start TUN stack on reload: %v. Disabling Fake-IP to prevent traffic blackholing.", err)
-						newActive.FakeIP = false
-						newActive.TUN = false
-					} else {
-						tunStack = ts
-						log.Printf("[smartnet] TUN adapter '%s' reloaded", tunStack.DeviceName())
-					}
-				} else if newActive != nil && newActive.FakeIP {
-					newActive.FakeIP = false
-				}
+				tunStack = initTUNStack(cfg, " on reload")
 
 				srv = resolver.New(cfg)
 				proxySrv = proxy.New(cfg)
+				proxySrv.SetShutdownHandler(shutdownHandler)
+				proxySrv.SetStatusProvider(makeDaemonStatusProvider(cfg, tunStack))
 				_ = srv.Start()
 				_ = proxySrv.Start()
 			}
@@ -1000,12 +1125,24 @@ func handleLog() {
 		return
 	}
 
-	data, err := os.ReadFile(logPath)
+	f, err := os.Open(logPath)
 	if err != nil {
 		if os.IsNotExist(err) {
 			fmt.Printf("%sLog file not found at %s. No logs recorded yet.%s\n", tester.Yellow, logPath, tester.Reset)
 			return
 		}
+		fmt.Printf("%sFailed to read log file %s: %v%s\n", tester.Red, logPath, err, tester.Reset)
+		os.Exit(1)
+	}
+
+	// Read bounded tail (up to 256 KiB) to avoid loading large logs into memory
+	const maxLogTailBytes int64 = 256 * 1024
+	if fi, statErr := f.Stat(); statErr == nil && fi.Size() > maxLogTailBytes {
+		_, _ = f.Seek(fi.Size()-maxLogTailBytes, io.SeekStart)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxLogTailBytes+4096))
+	_ = f.Close()
+	if err != nil {
 		fmt.Printf("%sFailed to read log file %s: %v%s\n", tester.Red, logPath, err, tester.Reset)
 		os.Exit(1)
 	}
@@ -1023,18 +1160,24 @@ func handleLog() {
 	}
 
 	if follow {
-		f, err := os.Open(logPath)
+		ff, err := os.Open(logPath)
 		if err != nil {
 			return
 		}
-		defer f.Close()
-		_, _ = f.Seek(0, io.SeekEnd)
-		reader := bufio.NewReader(f)
+		defer ff.Close()
+		offset, _ := ff.Seek(0, io.SeekEnd)
+		reader := bufio.NewReader(ff)
 		for {
 			line, err := reader.ReadString('\n')
 			if err == nil {
+				offset += int64(len(line))
 				fmt.Print(line)
 			} else {
+				if fi, statErr := os.Stat(logPath); statErr == nil && fi.Size() < offset {
+					offset = 0
+					_, _ = ff.Seek(0, io.SeekStart)
+					reader.Reset(ff)
+				}
 				time.Sleep(200 * time.Millisecond)
 			}
 		}
@@ -1215,8 +1358,8 @@ func handleProxy() {
 			os.Exit(1)
 		}
 		active.ProxyUpstream = os.Args[3]
-		_ = cfg.Save()
-		_ = service.Restart()
+		saveConfigOrExit(cfg)
+		restartServiceWarn()
 		fmt.Printf("%sActive profile '%s' proxy upstream set to %s%s\n", tester.Green, active.Name, os.Args[3], tester.Reset)
 	default:
 		fmt.Printf("%sUnknown proxy action: %s%s\n", tester.Red, action, tester.Reset)
@@ -1224,8 +1367,41 @@ func handleProxy() {
 	}
 }
 
+// verifyReleaseChecksum verifies that actualSHA256 matches the entry for assetName in checksumsData.
+// Returns (expectedHash, nil) on match, ("", errMissing) if not found, or (expectedHash, errMismatch) on mismatch.
+func verifyReleaseChecksum(checksumsData, assetName, actualSHA256 string) (string, error) {
+	var expectedSHA256 string
+	for _, line := range strings.Split(checksumsData, "\n") {
+		parts := strings.Fields(line)
+		if len(parts) < 2 {
+			continue
+		}
+		fileField := strings.TrimPrefix(parts[1], "*")
+		if fileField == assetName {
+			expectedSHA256 = strings.ToLower(parts[0])
+			break
+		}
+	}
+	if expectedSHA256 == "" {
+		return "", fmt.Errorf("checksum for %s not found in checksums.txt", assetName)
+	}
+	if !strings.EqualFold(expectedSHA256, actualSHA256) {
+		return expectedSHA256, fmt.Errorf("checksum mismatch for %s (expected %s, got %s)", assetName, expectedSHA256, actualSHA256)
+	}
+	return expectedSHA256, nil
+}
+
 func handleUpdate() {
+	skipVerify := false
+	for _, arg := range os.Args[2:] {
+		if arg == "--skip-verify" {
+			skipVerify = true
+		}
+	}
+
 	fmt.Printf("%s==> Checking and downloading latest SmartNet release...%s\n", tester.Bold, tester.Reset)
+
+	httpClient := &http.Client{Timeout: 60 * time.Second}
 
 	binName := fmt.Sprintf("smartnet-%s-%s", runtime.GOOS, runtime.GOARCH)
 	legacyBinName := fmt.Sprintf("smartdns-%s-%s", runtime.GOOS, runtime.GOARCH)
@@ -1236,14 +1412,14 @@ func handleUpdate() {
 
 	selectedAsset := binName
 	downloadURL := fmt.Sprintf("https://github.com/lovelystarcc/smartnet/releases/latest/download/%s", binName)
-	resp, err := http.Get(downloadURL)
+	resp, err := httpClient.Get(downloadURL)
 	if err != nil || resp.StatusCode != http.StatusOK {
 		if resp != nil {
 			_ = resp.Body.Close()
 		}
 		fallbackURL := fmt.Sprintf("https://github.com/lovelystarcc/smartnet/releases/latest/download/%s", legacyBinName)
 		selectedAsset = legacyBinName
-		resp, err = http.Get(fallbackURL)
+		resp, err = httpClient.Get(fallbackURL)
 	}
 
 	if err != nil {
@@ -1257,11 +1433,15 @@ func handleUpdate() {
 		os.Exit(1)
 	}
 
-	tmpFile := filepath.Join(os.TempDir(), fmt.Sprintf("smartnet_update_%d", os.Getpid()))
-	if runtime.GOOS == "windows" {
-		tmpFile += ".exe"
+	tmpDir, err := os.MkdirTemp("", "smartnet-update-*")
+	if err != nil {
+		fmt.Printf("%sFailed to create secure temp directory: %v%s\n", tester.Red, err, tester.Reset)
+		os.Exit(1)
 	}
-	out, err := os.OpenFile(tmpFile, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	defer os.RemoveAll(tmpDir)
+
+	tmpFile := filepath.Join(tmpDir, selectedAsset)
+	out, err := os.OpenFile(tmpFile, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0755)
 	if err != nil {
 		fmt.Printf("%sFailed to create temp file: %v%s\n", tester.Red, err, tester.Reset)
 		os.Exit(1)
@@ -1271,7 +1451,6 @@ func handleUpdate() {
 	mw := io.MultiWriter(out, hasher)
 	if _, err := io.Copy(mw, resp.Body); err != nil {
 		out.Close()
-		_ = os.Remove(tmpFile)
 		fmt.Printf("%sFailed to save update: %v%s\n", tester.Red, err, tester.Reset)
 		os.Exit(1)
 	}
@@ -1279,36 +1458,45 @@ func handleUpdate() {
 
 	actualSHA256 := hex.EncodeToString(hasher.Sum(nil))
 
-	// Verify checksum against releases checksums.txt
+	// Verify checksum against releases checksums.txt (fail-closed unless --skip-verify is passed)
 	checksumURL := "https://github.com/lovelystarcc/smartnet/releases/latest/download/checksums.txt"
-	cResp, cErr := http.Get(checksumURL)
-	if cErr == nil && cResp.StatusCode == http.StatusOK {
-		defer cResp.Body.Close()
-		cData, _ := io.ReadAll(io.LimitReader(cResp.Body, 65536))
-		var expectedSHA256 string
-		for _, line := range strings.Split(string(cData), "\n") {
-			parts := strings.Fields(line)
-			if len(parts) >= 2 && parts[1] == selectedAsset {
-				expectedSHA256 = strings.ToLower(parts[0])
-				break
-			}
-		}
-		if expectedSHA256 != "" {
-			if !strings.EqualFold(expectedSHA256, actualSHA256) {
-				_ = os.Remove(tmpFile)
-				fmt.Printf("%sSecurity Error: Checksum verification failed for %s!\nExpected: %s\nActual:   %s\nUpdate aborted.%s\n",
-					tester.Red, selectedAsset, expectedSHA256, actualSHA256, tester.Reset)
-				os.Exit(1)
-			}
-			fmt.Printf("%sChecksum verified: SHA256 %s%s\n", tester.Cyan, actualSHA256[:16]+"...", tester.Reset)
-		} else {
-			fmt.Printf("%sWarning: Checksum for %s not found in checksums.txt.%s\n", tester.Yellow, selectedAsset, tester.Reset)
-		}
-	} else {
+	cResp, cErr := httpClient.Get(checksumURL)
+	if cErr != nil || cResp == nil || cResp.StatusCode != http.StatusOK {
 		if cResp != nil {
 			_ = cResp.Body.Close()
 		}
-		fmt.Printf("%sWarning: Could not fetch checksums.txt to verify binary integrity.%s\n", tester.Yellow, tester.Reset)
+		if !skipVerify {
+			fmt.Printf("%sSecurity Error: Could not fetch checksums.txt to verify binary integrity. Aborting update (pass --skip-verify to bypass).%s\n", tester.Red, tester.Reset)
+			os.Exit(1)
+		}
+		fmt.Printf("%sWarning: Could not fetch checksums.txt; proceeding due to --skip-verify.%s\n", tester.Yellow, tester.Reset)
+	} else {
+		cData, readErr := io.ReadAll(io.LimitReader(cResp.Body, 65536))
+		_ = cResp.Body.Close()
+		if readErr != nil {
+			if !skipVerify {
+				fmt.Printf("%sSecurity Error: Failed to read checksums.txt: %v. Aborting update.%s\n", tester.Red, readErr, tester.Reset)
+				os.Exit(1)
+			}
+			fmt.Printf("%sWarning: Failed to read checksums.txt; proceeding due to --skip-verify.%s\n", tester.Yellow, tester.Reset)
+		} else {
+			expectedSHA256, vErr := verifyReleaseChecksum(string(cData), selectedAsset, actualSHA256)
+			if vErr != nil {
+				if expectedSHA256 != "" {
+					// Explicit checksum mismatch: ALWAYS abort, even with --skip-verify
+					fmt.Printf("%sSecurity Error: Checksum verification failed for %s!\nExpected: %s\nActual:   %s\nUpdate aborted.%s\n",
+						tester.Red, selectedAsset, expectedSHA256, actualSHA256, tester.Reset)
+					os.Exit(1)
+				}
+				if !skipVerify {
+					fmt.Printf("%sSecurity Error: %v. Aborting update (pass --skip-verify to bypass).%s\n", tester.Red, vErr, tester.Reset)
+					os.Exit(1)
+				}
+				fmt.Printf("%sWarning: %v; proceeding due to --skip-verify.%s\n", tester.Yellow, vErr, tester.Reset)
+			} else {
+				fmt.Printf("%sChecksum verified: SHA256 %s%s\n", tester.Cyan, actualSHA256[:16]+"...", tester.Reset)
+			}
+		}
 	}
 
 	// On macOS: apply ad-hoc codesign
@@ -1433,13 +1621,21 @@ func handleUninstall() {
 		fmt.Printf("%sWarning: error during service uninstall: %v%s\n", tester.Yellow, err, tester.Reset)
 	}
 
-	// 3. Clear any active or stale routes (only load config if it already exists)
+	// 3. Clear any active or stale routes (including Fake-IP 198.18.0.0/15 TUN route)
 	if _, statErr := os.Stat(config.GetConfigPath()); statErr == nil {
 		if cfg, err := config.Load(); err == nil && cfg != nil {
 			if active := cfg.GetActive(); active != nil && active.Upstream != "" {
 				network.ClearStaleRoutes(active.Upstream)
 			}
 		}
+	}
+	switch runtime.GOOS {
+	case "darwin":
+		_, _ = service.RunElevated("route", "delete", "-net", "198.18.0.0/15")
+	case "linux":
+		_, _ = service.RunElevated("ip", "route", "del", "198.18.0.0/15")
+	case "windows":
+		_ = exec.Command("route", "delete", "198.18.0.0", "mask", "255.254.0.0").Run()
 	}
 
 	// 4. Purge configurations, profiles, and logs if requested
@@ -1491,7 +1687,9 @@ func handleUninstall() {
 			}
 			filesToPurge = append(filesToPurge,
 				"/var/log/smartnet.log",
+				"/var/log/smartnet.err",
 				"/var/log/smartdns.log",
+				"/var/log/smartdns.err",
 				network.ResolvConfBackup,
 				network.ResolvConfSymlinkBackup,
 			)
@@ -1543,6 +1741,18 @@ func handleUninstall() {
 			filepath.Join(home, ".config", "fish", "completions", "smartdns.fish"),
 			filepath.Join(home, ".zsh", "completion", "_smartnet"),
 			filepath.Join(home, ".zsh", "completion", "_smartdns"),
+		)
+	}
+	if sudoUser := os.Getenv("SUDO_USER"); sudoUser != "" && sudoUser != "root" {
+		userHome := filepath.Join("/home", sudoUser)
+		if runtime.GOOS == "darwin" {
+			userHome = filepath.Join("/Users", sudoUser)
+		}
+		completionFiles = append(completionFiles,
+			filepath.Join(userHome, ".config", "fish", "completions", "smartnet.fish"),
+			filepath.Join(userHome, ".config", "fish", "completions", "smartdns.fish"),
+			filepath.Join(userHome, ".zsh", "completion", "_smartnet"),
+			filepath.Join(userHome, ".zsh", "completion", "_smartdns"),
 		)
 	}
 	for _, cf := range completionFiles {
@@ -1664,15 +1874,15 @@ func handleFakeIP() {
 	switch action {
 	case "on", "enable":
 		active.FakeIP = true
-		_ = cfg.Save()
-		_ = service.Restart()
+		saveConfigOrExit(cfg)
+		restartServiceWarn()
 		fmt.Printf("%sFake-IP mode enabled for profile '%s'. Daemon reloaded.%s\n", tester.Green, active.Name, tester.Reset)
 	case "off", "disable":
 		active.FakeIP = false
 		_ = fakeip.ClearDaemon(cfg.ProxyAddr)
 		fakeip.DefaultPool.Clear()
-		_ = cfg.Save()
-		_ = service.Restart()
+		saveConfigOrExit(cfg)
+		restartServiceWarn()
 		network.FlushDNSCache()
 		fmt.Printf("%sFake-IP mode disabled for profile '%s'. Daemon reloaded & DNS cache flushed.%s\n", tester.Yellow, active.Name, tester.Reset)
 	case "clear":
@@ -1733,9 +1943,12 @@ func handleBypass() {
 			os.Exit(1)
 		}
 		domain := os.Args[3]
-		_ = cfg.AddBypassDomain(active.Name, domain)
-		_ = cfg.Save()
-		_ = service.Restart()
+		if err := cfg.AddBypassDomain(active.Name, domain); err != nil {
+			fmt.Printf("%sError: %v%s\n", tester.Red, err, tester.Reset)
+			os.Exit(1)
+		}
+		saveConfigOrExit(cfg)
+		restartServiceWarn()
 		fmt.Printf("%sAdded '%s' to bypass list for profile '%s'. Daemon reloaded.%s\n", tester.Green, domain, active.Name, tester.Reset)
 	case "remove", "rm", "delete":
 		if len(os.Args) < 4 {
@@ -1743,9 +1956,12 @@ func handleBypass() {
 			os.Exit(1)
 		}
 		domain := os.Args[3]
-		_ = cfg.RemoveBypassDomain(active.Name, domain)
-		_ = cfg.Save()
-		_ = service.Restart()
+		if err := cfg.RemoveBypassDomain(active.Name, domain); err != nil {
+			fmt.Printf("%sError: %v%s\n", tester.Red, err, tester.Reset)
+			os.Exit(1)
+		}
+		saveConfigOrExit(cfg)
+		restartServiceWarn()
 		fmt.Printf("%sRemoved '%s' from bypass list for profile '%s'. Daemon reloaded.%s\n", tester.Green, domain, active.Name, tester.Reset)
 	default:
 		fmt.Printf("%sUnknown bypass action: %s%s (use: add, remove, list)\n", tester.Red, action, tester.Reset)
@@ -1786,17 +2002,18 @@ func handleTUN() {
 	case "on", "enable":
 		active.TUN = true
 		active.FakeIP = true // TUN requires Fake-IP to route domains into 198.18.0.0/15
-		_ = cfg.Save()
-		_ = service.Restart()
+		saveConfigOrExit(cfg)
+		restartServiceWarn()
 		network.FlushDNSCache()
 		fmt.Printf("%sTUN mode enabled for profile '%s'. Fake-IP enabled. Daemon reloaded.%s\n", tester.Green, active.Name, tester.Reset)
 		fmt.Println("  Domain traffic resolves into 198.18.0.0/15 and routes via TUN transparently. Direct IP connections bypass the tunnel.")
 	case "off", "disable":
 		active.TUN = false
 		active.FakeIP = false
+		_ = fakeip.ClearDaemon(cfg.ProxyAddr)
 		fakeip.DefaultPool.Clear()
-		_ = cfg.Save()
-		_ = service.Restart()
+		saveConfigOrExit(cfg)
+		restartServiceWarn()
 		network.FlushDNSCache()
 		fmt.Printf("%sTUN mode disabled for profile '%s'. Fake-IP cleared & daemon reloaded.%s\n", tester.Yellow, active.Name, tester.Reset)
 	case "status":
@@ -1844,6 +2061,80 @@ Usage:
 	}
 }
 
+func activateVPN(cfg *config.Config, active *config.Profile, noTun bool) {
+	if active.VLESS == nil {
+		fmt.Printf("%sNo VLESS configuration found for profile '%s'.%s\nConfigure it first:\n  smartnet vpn set vless://uuid@server:port?security=reality&sni=...&pbk=...\n", tester.Yellow, active.Name, tester.Reset)
+		os.Exit(1)
+	}
+
+	active.VPN = true
+	if !noTun {
+		active.TUN = true
+		active.FakeIP = true
+	} else {
+		tunWasActive := active.TUN
+		active.TUN = false
+		active.FakeIP = false
+		if tunWasActive {
+			_ = fakeip.ClearDaemon(cfg.ProxyAddr)
+			fakeip.DefaultPool.Clear()
+			network.FlushDNSCache()
+		}
+	}
+
+	saveConfigOrExit(cfg)
+	restartServiceWarn()
+
+	if !noTun {
+		iface, err := network.ActiveInterface()
+		if err != nil {
+			iface = "Wi-Fi"
+		}
+		_ = network.EnsureRouteBypass(active.Upstream)
+		if err := ensureServiceReadyAndSetDNS(iface); err != nil {
+			fmt.Printf("%sError activating VPN: %v%s\n", tester.Red, err, tester.Reset)
+			active.VPN = false
+			active.TUN = false
+			active.FakeIP = false
+			_ = cfg.Save()
+			_ = network.ResetDNSServers(iface)
+			os.Exit(1)
+		}
+	}
+
+	fmt.Printf("%sVLESS-Reality VPN enabled for profile '%s'.%s\n", tester.Green, active.Name, tester.Reset)
+	if !noTun {
+		fmt.Printf("  • Mode        : %sFake-IP Transparent Proxy%s (198.18.0.0/15, domain traffic routed via TUN)\n", tester.Bold, tester.Reset)
+		fmt.Printf("  • Server      : %s:%d (SNI: %s)\n", active.VLESS.Server, active.VLESS.Port, active.VLESS.ServerName)
+		fmt.Printf("  • Adapter     : Virtual TUN + Fake-IP (198.18.0.0/15)\n")
+		fmt.Printf("  • System DNS  : 127.0.0.1 (active)\n")
+		fmt.Printf("  • Note        : Raw IP connections and pre-cached IPs bypass TUN proxy\n")
+	} else {
+		fmt.Printf("  • Mode        : %sProxy Backend Only%s (127.0.0.1:7890, TUN disabled)\n", tester.Cyan, tester.Reset)
+		fmt.Printf("  • Server      : %s:%d (SNI: %s)\n", active.VLESS.Server, active.VLESS.Port, active.VLESS.ServerName)
+	}
+}
+
+func deactivateVPN(cfg *config.Config, active *config.Profile, showKeepDNSNote bool) {
+	active.VPN = false
+	tunWasActive := active.TUN
+	active.TUN = false
+	active.FakeIP = false
+	_ = fakeip.ClearDaemon(cfg.ProxyAddr)
+	fakeip.DefaultPool.Clear()
+	saveConfigOrExit(cfg)
+	restartServiceWarn()
+	network.FlushDNSCache()
+	fmt.Printf("%sVLESS-Reality VPN disabled for profile '%s'.%s\n", tester.Yellow, active.Name, tester.Reset)
+	if tunWasActive {
+		fmt.Printf("  • TUN transparent proxy adapter disabled.\n")
+	}
+	fmt.Printf("  • Fake-IP disabled, pool cleared & DNS cache flushed.\n")
+	if showKeepDNSNote {
+		fmt.Printf("  • System DNS remains active for SmartDNS. (Run 'smartnet off' to disable DNS completely)\n")
+	}
+}
+
 func handleVPN() {
 	cfg, err := config.Load()
 	if err != nil {
@@ -1858,6 +2149,7 @@ func handleVPN() {
 	}
 
 	if len(os.Args) < 3 {
+		daemonSt, daemonErr := proxy.QueryDaemonStatus(cfg.ProxyAddr)
 		statusStr := fmt.Sprintf("%s● Inactive%s", tester.Yellow, tester.Reset)
 		if active.VPN {
 			serverDesc := "configured"
@@ -1866,7 +2158,11 @@ func handleVPN() {
 			}
 			tunNote := ""
 			if active.TUN {
-				tunNote = ", TUN transparent mode"
+				if daemonErr == nil && !daemonSt.TUNActive {
+					tunNote = ", TUN inactive in daemon"
+				} else {
+					tunNote = ", TUN transparent mode"
+				}
 			}
 			statusStr = fmt.Sprintf("%s● Active%s (%s%s)", tester.Green, tester.Reset, serverDesc, tunNote)
 		} else if active.VLESS != nil {
@@ -1906,125 +2202,22 @@ func handleVPN() {
 	action := strings.ToLower(os.Args[2])
 	switch action {
 	case "on", "enable":
-		if active.VLESS == nil {
-			fmt.Printf("%sNo VLESS configuration found for profile '%s'.%s\nConfigure it first:\n  smartnet vpn set vless://uuid@server:port?security=reality&sni=...&pbk=...\n", tester.Yellow, active.Name, tester.Reset)
-			os.Exit(1)
-		}
-
 		noTun := false
 		for _, arg := range os.Args[3:] {
 			if arg == "--no-tun" || arg == "--proxy-only" {
 				noTun = true
 			}
 		}
-
-		active.VPN = true
-		if !noTun {
-			active.TUN = true
-			active.FakeIP = true
-		} else {
-			tunWasActive := active.TUN
-			active.TUN = false
-			active.FakeIP = false
-			if tunWasActive {
-				fakeip.DefaultPool.Clear()
-				network.FlushDNSCache()
-			}
-		}
-
-		_ = cfg.Save()
-		_ = service.Restart()
-
-		if !noTun {
-			iface, err := network.ActiveInterface()
-			if err != nil {
-				iface = "Wi-Fi"
-			}
-			_ = network.EnsureRouteBypass(active.Upstream)
-			if err := ensureServiceReadyAndSetDNS(iface); err != nil {
-				fmt.Printf("%sError activating VPN: %v%s\n", tester.Red, err, tester.Reset)
-				active.VPN = false
-				active.TUN = false
-				active.FakeIP = false
-				_ = cfg.Save()
-				_ = network.ResetDNSServers(iface)
-				os.Exit(1)
-			}
-		}
-
-		fmt.Printf("%sVLESS-Reality VPN enabled for profile '%s'.%s\n", tester.Green, active.Name, tester.Reset)
-		if !noTun {
-			fmt.Printf("  • Mode        : %sFake-IP Transparent Proxy%s (198.18.0.0/15, domain traffic routed via TUN)\n", tester.Bold, tester.Reset)
-			fmt.Printf("  • Server      : %s:%d (SNI: %s)\n", active.VLESS.Server, active.VLESS.Port, active.VLESS.ServerName)
-			fmt.Printf("  • Adapter     : Virtual TUN + Fake-IP (198.18.0.0/15)\n")
-			fmt.Printf("  • System DNS  : 127.0.0.1 (active)\n")
-			fmt.Printf("  • Note        : Raw IP connections and pre-cached IPs bypass TUN proxy\n")
-		} else {
-			fmt.Printf("  • Mode        : %sProxy Backend Only%s (127.0.0.1:7890, TUN disabled)\n", tester.Cyan, tester.Reset)
-			fmt.Printf("  • Server      : %s:%d (SNI: %s)\n", active.VLESS.Server, active.VLESS.Port, active.VLESS.ServerName)
-		}
+		activateVPN(cfg, active, noTun)
 
 	case "off", "disable":
-		active.VPN = false
-		tunWasActive := active.TUN
-		active.TUN = false
-		active.FakeIP = false
-		fakeip.DefaultPool.Clear()
-		_ = cfg.Save()
-		_ = service.Restart()
-		network.FlushDNSCache()
-		fmt.Printf("%sVLESS-Reality VPN disabled for profile '%s'.%s\n", tester.Yellow, active.Name, tester.Reset)
-		if tunWasActive {
-			fmt.Printf("  • TUN transparent proxy adapter disabled.\n")
-		}
-		fmt.Printf("  • Fake-IP disabled, pool cleared & DNS cache flushed.\n")
-		fmt.Printf("  • System DNS remains active for SmartDNS. (Run 'smartnet off' to disable DNS completely)\n")
+		deactivateVPN(cfg, active, true)
 
 	case "toggle":
 		if active.VPN {
-			active.VPN = false
-			tunWasActive := active.TUN
-			active.TUN = false
-			active.FakeIP = false
-			fakeip.DefaultPool.Clear()
-			_ = cfg.Save()
-			_ = service.Restart()
-			network.FlushDNSCache()
-			fmt.Printf("%sVLESS-Reality VPN disabled for profile '%s'.%s\n", tester.Yellow, active.Name, tester.Reset)
-			if tunWasActive {
-				fmt.Printf("  • TUN transparent proxy adapter disabled.\n")
-			}
-			fmt.Printf("  • Fake-IP disabled, pool cleared & DNS cache flushed.\n")
+			deactivateVPN(cfg, active, false)
 		} else {
-			if active.VLESS == nil {
-				fmt.Printf("%sNo VLESS configuration found for profile '%s'.%s\nConfigure it first:\n  smartnet vpn set vless://...\n", tester.Yellow, active.Name, tester.Reset)
-				os.Exit(1)
-			}
-			active.VPN = true
-			active.TUN = true
-			active.FakeIP = true
-
-			_ = cfg.Save()
-			_ = service.Restart()
-
-			iface, err := network.ActiveInterface()
-			if err != nil {
-				iface = "Wi-Fi"
-			}
-			_ = network.EnsureRouteBypass(active.Upstream)
-			if err := ensureServiceReadyAndSetDNS(iface); err != nil {
-				fmt.Printf("%sError activating VPN: %v%s\n", tester.Red, err, tester.Reset)
-				active.VPN = false
-				active.TUN = false
-				active.FakeIP = false
-				_ = cfg.Save()
-				_ = network.ResetDNSServers(iface)
-				os.Exit(1)
-			}
-
-			fmt.Printf("%sVLESS-Reality VPN enabled for profile '%s'.%s\n", tester.Green, active.Name, tester.Reset)
-			fmt.Printf("  • Mode   : Fake-IP Transparent Proxy (198.18.0.0/15, domain traffic routed via TUN)\n")
-			fmt.Printf("  • Server : %s:%d (SNI: %s)\n", active.VLESS.Server, active.VLESS.Port, active.VLESS.ServerName)
+			activateVPN(cfg, active, false)
 		}
 
 	case "set":
@@ -2039,8 +2232,8 @@ func handleVPN() {
 			os.Exit(1)
 		}
 		active.VLESS = vlessCfg
-		_ = cfg.Save()
-		_ = service.Restart()
+		saveConfigOrExit(cfg)
+		restartServiceWarn()
 		fmt.Printf("%sVLESS Reality configured for profile '%s':%s\n", tester.Green, active.Name, tester.Reset)
 		fmt.Printf("  Server     : %s:%d\n", vlessCfg.Server, vlessCfg.Port)
 		fmt.Printf("  Camouflage : %s\n", vlessCfg.ServerName)
@@ -2060,7 +2253,11 @@ func handleVPN() {
 		}
 		tunStr := "disabled"
 		if active.TUN {
-			tunStr = "enabled"
+			if st, err := proxy.QueryDaemonStatus(cfg.ProxyAddr); err == nil && !st.TUNActive {
+				tunStr = "configured (inactive in daemon)"
+			} else {
+				tunStr = "enabled"
+			}
 		}
 		fmt.Printf("VPN: profile '%s', state: %s, server: %s, TUN: %s\n", active.Name, statusStr, server, tunStr)
 

@@ -50,6 +50,9 @@ func ParseURL(rawURL string) (*config.VLESSConfig, error) {
 	if uuidStr == "" {
 		return nil, fmt.Errorf("missing UUID in VLESS URL")
 	}
+	if _, err := parseUUID(uuidStr); err != nil {
+		return nil, fmt.Errorf("invalid UUID in VLESS URL: %w", err)
+	}
 
 	server := u.Hostname()
 	if server == "" {
@@ -81,8 +84,20 @@ func ParseURL(rawURL string) (*config.VLESSConfig, error) {
 		return nil, fmt.Errorf("unsupported VLESS flow %q: xtls-rprx-vision is not supported, configure VLESS without flow", cfg.Flow)
 	}
 
-	if len(cfg.ShortID) > 16 {
-		return nil, fmt.Errorf("invalid reality short_id %q: maximum length is 16 hex characters (8 bytes)", cfg.ShortID)
+	if cfg.ShortID != "" {
+		sidBytes, err := hex.DecodeString(cfg.ShortID)
+		if err != nil {
+			return nil, fmt.Errorf("invalid reality short_id hex %q: %w", cfg.ShortID, err)
+		}
+		if len(sidBytes) > 8 {
+			return nil, fmt.Errorf("invalid reality short_id %q: maximum length is 16 hex characters (8 bytes)", cfg.ShortID)
+		}
+	}
+
+	if cfg.PublicKey != "" {
+		if _, err := decodeRealityPublicKey(cfg.PublicKey); err != nil {
+			return nil, err
+		}
 	}
 
 	if cfg.ServerName == "" {
@@ -184,7 +199,6 @@ type vlessConn struct {
 	writeMu      sync.Mutex
 	headerRead   bool
 	isUDP        bool
-	udpBuf       []byte
 	closeWritten atomic.Bool
 }
 
@@ -243,12 +257,6 @@ func (c *vlessConn) Read(b []byte) (int, error) {
 	defer c.readMu.Unlock()
 
 	for {
-		if len(c.udpBuf) > 0 {
-			n := copy(b, c.udpBuf)
-			c.udpBuf = c.udpBuf[n:]
-			return n, nil
-		}
-
 		// Read 2-byte datagram length prefix
 		var lenBuf [2]byte
 		if _, err := io.ReadFull(c.Conn, lenBuf[:]); err != nil {
@@ -269,7 +277,7 @@ func (c *vlessConn) Read(b []byte) (int, error) {
 		}
 		n := copy(b, packet)
 		if n < packetLen {
-			c.udpBuf = packet[n:]
+			return n, io.ErrShortBuffer
 		}
 		return n, nil
 	}
@@ -474,13 +482,35 @@ func resolveServerViaBootstrap(ctx context.Context, host string, bootstrap []str
 	return "", fmt.Errorf("bootstrap resolution failed for %s", host)
 }
 
-func realityHandshake(ctx context.Context, rawConn net.Conn, cfg *config.VLESSConfig) (net.Conn, error) {
-	pubKeyBytes, err := base64.RawURLEncoding.DecodeString(cfg.PublicKey)
-	if err != nil {
-		pubKeyBytes, err = base64.URLEncoding.DecodeString(cfg.PublicKey)
-		if err != nil {
-			return nil, fmt.Errorf("invalid reality public key base64: %w", err)
+func decodeRealityPublicKey(pbk string) (*ecdh.PublicKey, error) {
+	encodings := []*base64.Encoding{
+		base64.RawURLEncoding,
+		base64.URLEncoding,
+		base64.RawStdEncoding,
+		base64.StdEncoding,
+	}
+	var pubKeyBytes []byte
+	var decodeErr error
+	for _, enc := range encodings {
+		pubKeyBytes, decodeErr = enc.DecodeString(pbk)
+		if decodeErr == nil {
+			break
 		}
+	}
+	if decodeErr != nil {
+		return nil, fmt.Errorf("invalid reality public key base64: %w", decodeErr)
+	}
+	pub, err := ecdh.X25519().NewPublicKey(pubKeyBytes)
+	if err != nil {
+		return nil, fmt.Errorf("invalid reality x25519 public key: %w", err)
+	}
+	return pub, nil
+}
+
+func realityHandshake(ctx context.Context, rawConn net.Conn, cfg *config.VLESSConfig) (net.Conn, error) {
+	publicKey, err := decodeRealityPublicKey(cfg.PublicKey)
+	if err != nil {
+		return nil, err
 	}
 	var shortIDBytes []byte
 	if cfg.ShortID != "" {
@@ -514,7 +544,7 @@ func realityHandshake(ctx context.Context, rawConn net.Conn, cfg *config.VLESSCo
 			}
 			h := hmac.New(sha512.New, authKey)
 			h.Write(pub)
-			if !bytes.Equal(h.Sum(nil), cert.Signature) {
+			if !hmac.Equal(h.Sum(nil), cert.Signature) {
 				return fmt.Errorf("reality: certificate signature mismatch; server authentication failed")
 			}
 			verified = true
@@ -527,6 +557,9 @@ func realityHandshake(ctx context.Context, rawConn net.Conn, cfg *config.VLESSCo
 	}
 
 	hello := uConn.HandshakeState.Hello
+	if len(hello.Raw) < 39+32 || hello.Raw[38] != 32 {
+		return nil, fmt.Errorf("reality: unexpected ClientHello layout (len=%d)", len(hello.Raw))
+	}
 	hello.SessionId = make([]byte, 32)
 	copy(hello.Raw[39:], hello.SessionId) // Clear AAD in raw ClientHello
 
@@ -537,11 +570,6 @@ func realityHandshake(ctx context.Context, rawConn net.Conn, cfg *config.VLESSCo
 	binary.BigEndian.PutUint32(hello.SessionId[4:], uint32(time.Now().Unix()))
 	if len(shortIDBytes) > 0 {
 		copy(hello.SessionId[8:16], shortIDBytes)
-	}
-
-	publicKey, err := ecdh.X25519().NewPublicKey(pubKeyBytes)
-	if err != nil {
-		return nil, fmt.Errorf("invalid x25519 public key: %w", err)
 	}
 
 	ecdhe := uConn.HandshakeState.State13.KeyShareKeys.Ecdhe

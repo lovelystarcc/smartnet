@@ -16,6 +16,9 @@ func TestGenerate(t *testing.T) {
 		if !strings.Contains(script, "smartdns") {
 			t.Errorf("Generate(%q) missing smartdns in script", sh)
 		}
+		if !strings.Contains(script, "log") {
+			t.Errorf("Generate(%q) missing log command in script", sh)
+		}
 	}
 
 	_, err := Generate("unknown")

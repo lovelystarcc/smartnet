@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -91,7 +93,7 @@ func macActiveInterface() (string, error) {
 	if err == nil {
 		lines := strings.Split(string(orderOut), "\n")
 		for i, line := range lines {
-			if strings.Contains(line, fmt.Sprintf("Device: %s", dev)) {
+			if strings.Contains(line, fmt.Sprintf("Device: %s)", dev)) {
 				if i > 0 && strings.HasPrefix(lines[i-1], "(") {
 					parts := strings.SplitN(lines[i-1], ") ", 2)
 					if len(parts) == 2 {
@@ -340,17 +342,33 @@ func linuxResetDNSServers(iface string) error {
 	return nil
 }
 
+func resolvConfHasLocalDNS(content string) bool {
+	for _, line := range strings.Split(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, ";") {
+			continue
+		}
+		fields := strings.Fields(trimmed)
+		if len(fields) >= 2 && fields[0] == "nameserver" && fields[1] == "127.0.0.1" {
+			return true
+		}
+	}
+	return false
+}
+
 // IsLinuxDNSSet checks if 127.0.0.1 is configured as system DNS on Linux
 func IsLinuxDNSSet(iface string) bool {
 	if data, err := os.ReadFile("/etc/resolv.conf"); err == nil {
-		if strings.Contains(string(data), "nameserver 127.0.0.1") {
+		if resolvConfHasLocalDNS(string(data)) {
 			return true
 		}
 	}
 	if _, err := exec.LookPath("resolvectl"); err == nil {
 		if out, err := exec.Command("resolvectl", "dns", iface).Output(); err == nil {
-			if strings.Contains(string(out), "127.0.0.1") {
-				return true
+			for _, field := range strings.Fields(string(out)) {
+				if field == "127.0.0.1" {
+					return true
+				}
 			}
 		}
 	}
@@ -426,8 +444,34 @@ func FlushDNSCache() {
 	}
 }
 
-// GetPhysicalGateway returns the default gateway IP for physical interfaces (e.g. 172.20.10.1)
+const gatewayCacheTTL = 30 * time.Second
+
+var (
+	gatewayCacheMu   sync.Mutex
+	gatewayCachedVal string
+	gatewayCachedAt  time.Time
+	gatewayCacheInit bool
+	gatewayFetcher   = fetchPhysicalGateway
+)
+
+// GetPhysicalGateway returns the default gateway IP for physical interfaces (e.g. 172.20.10.1),
+// cached for 30 seconds to avoid spawning OS subprocesses on every DNS query.
 func GetPhysicalGateway() string {
+	gatewayCacheMu.Lock()
+	defer gatewayCacheMu.Unlock()
+
+	if gatewayCacheInit && time.Since(gatewayCachedAt) < gatewayCacheTTL {
+		return gatewayCachedVal
+	}
+
+	gw := gatewayFetcher()
+	gatewayCachedVal = gw
+	gatewayCachedAt = time.Now()
+	gatewayCacheInit = true
+	return gw
+}
+
+func fetchPhysicalGateway() string {
 	if runtime.GOOS == "darwin" {
 		return macGetPhysicalGateway()
 	}
@@ -595,6 +639,20 @@ func windowsGetDNSServers(iface string) ([]string, error) {
 	return []string{"DHCP (Default)"}, nil
 }
 
+func buildWindowsSetDNSCommand(iface, primary, secondary string) string {
+	escapedAlias := escapePowerShellString(iface)
+	var addrs []string
+	addrs = append(addrs, fmt.Sprintf("'%s'", escapePowerShellString(primary)))
+	if secondary != "" {
+		addrs = append(addrs, fmt.Sprintf("'%s'", escapePowerShellString(secondary)))
+	} else if primary == "127.0.0.1" {
+		// Pin IPv6 DNS to loopback ::1 so dual-stack Windows clients do not leak queries via ISP DHCPv6/SLAAC
+		addrs = append(addrs, "'::1'")
+	}
+	psArray := fmt.Sprintf("@(%s)", strings.Join(addrs, ", "))
+	return fmt.Sprintf(`$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $alias = '%s'; $addrs = %s; $adapter = Get-NetAdapter -Name $alias -ErrorAction SilentlyContinue; if ($adapter) { Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ServerAddresses $addrs -ErrorAction Stop } else { Set-DnsClientServerAddress -InterfaceAlias $alias -ServerAddresses $addrs -ErrorAction Stop }`, escapedAlias, psArray)
+}
+
 func windowsSetDNSServers(iface string, servers ...string) error {
 	if len(servers) > 0 && servers[0] == "empty" {
 		return windowsResetDNSServers(iface)
@@ -610,12 +668,7 @@ func windowsSetDNSServers(iface string, servers ...string) error {
 	}
 
 	// 1. Try modern PowerShell Set-DnsClientServerAddress with UTF-8
-	escapedAlias := escapePowerShellString(iface)
-	psArray := fmt.Sprintf("@('%s')", escapePowerShellString(primary))
-	if secondary != "" {
-		psArray = fmt.Sprintf("@('%s', '%s')", escapePowerShellString(primary), escapePowerShellString(secondary))
-	}
-	psCmd := fmt.Sprintf(`$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $alias = '%s'; $addrs = %s; $adapter = Get-NetAdapter -Name $alias -ErrorAction SilentlyContinue; if ($adapter) { Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -ServerAddresses $addrs -ErrorAction Stop; Set-DnsClientServerAddress -InterfaceIndex $adapter.InterfaceIndex -AddressFamily IPv6 -ResetServerAddresses -ErrorAction SilentlyContinue } else { Set-DnsClientServerAddress -InterfaceAlias $alias -ServerAddresses $addrs -ErrorAction Stop }`, escapedAlias, psArray)
+	psCmd := buildWindowsSetDNSCommand(iface, primary, secondary)
 	cmdPS := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", psCmd)
 	hideWindow(cmdPS)
 	if outPS, errPS := cmdPS.CombinedOutput(); errPS == nil {
@@ -664,7 +717,7 @@ func IsWindowsDNSSet(iface string) bool {
 		return false
 	}
 	for _, s := range servers {
-		if strings.Contains(s, "127.0.0.1") {
+		if strings.TrimSpace(s) == "127.0.0.1" {
 			return true
 		}
 	}
