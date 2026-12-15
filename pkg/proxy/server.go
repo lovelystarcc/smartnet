@@ -113,9 +113,11 @@ func Dial(cfg *config.Config, network, target string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(target)
 	if err == nil {
 		if ip := net.ParseIP(host); ip != nil && fakeip.DefaultPool.IsFakeIP(ip) {
-			if realDomain, found := fakeip.DefaultPool.LookupIP(ip); found {
-				target = net.JoinHostPort(realDomain, port)
+			realDomain, found := fakeip.DefaultPool.LookupIP(ip)
+			if !found {
+				return nil, fmt.Errorf("fake-ip %s has no active domain mapping (dropping to prevent routing loop)", host)
 			}
+			target = net.JoinHostPort(realDomain, port)
 		}
 	}
 
@@ -124,7 +126,7 @@ func Dial(cfg *config.Config, network, target string) (net.Conn, error) {
 		if active != nil {
 			// If VPN mode is active and VLESS is configured, tunnel through VLESS-Reality!
 			if active.VPN && active.VLESS != nil {
-				d := vless.NewDialer(active.VLESS)
+				d := vless.NewDialerWithBootstrap(active.VLESS, active.Bootstrap)
 				return d.Dial(network, target)
 			}
 

@@ -22,12 +22,16 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/miekg/dns"
 	utls "github.com/refraction-networking/utls"
 	"golang.org/x/crypto/hkdf"
 
 	"smartnet/pkg/config"
+	"smartnet/pkg/fakeip"
+	"smartnet/pkg/network"
 )
 
 // ParseURL parses a vless:// URI into a VLESSConfig.
@@ -90,8 +94,9 @@ func ParseURL(rawURL string) (*config.VLESSConfig, error) {
 
 // Dialer establishes outbound connections over VLESS-Reality.
 type Dialer struct {
-	cfg     *config.VLESSConfig
-	rootCAs *x509.CertPool
+	cfg       *config.VLESSConfig
+	rootCAs   *x509.CertPool
+	bootstrap []string
 }
 
 // NewDialer creates a new VLESS dialer.
@@ -99,16 +104,29 @@ func NewDialer(cfg *config.VLESSConfig) *Dialer {
 	return &Dialer{cfg: cfg}
 }
 
+// NewDialerWithBootstrap creates a VLESS dialer that resolves domain server addresses
+// via bootstrap DNS to avoid self-routing loops when system DNS uses Fake-IP.
+func NewDialerWithBootstrap(cfg *config.VLESSConfig, bootstrap []string) *Dialer {
+	return &Dialer{cfg: cfg, bootstrap: bootstrap}
+}
+
 // Dial connects to target (host:port) through the VLESS server.
-func (d *Dialer) Dial(network, target string) (net.Conn, error) {
-	return d.DialContext(context.Background(), network, target)
+func (d *Dialer) Dial(networkName, target string) (net.Conn, error) {
+	return d.DialContext(context.Background(), networkName, target)
 }
 
 // DialContext connects to target through the VLESS server with context.
-func (d *Dialer) DialContext(ctx context.Context, network, target string) (net.Conn, error) {
-	serverAddr := net.JoinHostPort(d.cfg.Server, strconv.Itoa(d.cfg.Port))
+func (d *Dialer) DialContext(ctx context.Context, networkName, target string) (net.Conn, error) {
+	dialHost, err := d.resolveServerHost(ctx)
+	if err != nil {
+		return nil, err
+	}
+	serverAddr := net.JoinHostPort(dialHost, strconv.Itoa(d.cfg.Port))
 
-	var dialer net.Dialer
+	dialer := net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	rawConn, err := dialer.DialContext(ctx, "tcp", serverAddr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to VLESS server %s: %w", serverAddr, err)
@@ -136,7 +154,7 @@ func (d *Dialer) DialContext(ctx context.Context, network, target string) (net.C
 	}
 
 	// Build and send VLESS request header
-	isUDP := strings.HasPrefix(network, "udp")
+	isUDP := strings.HasPrefix(networkName, "udp")
 	cmd := byte(0x01) // TCP
 	if isUDP {
 		cmd = byte(0x02) // UDP
@@ -162,18 +180,16 @@ type closeWriter interface {
 
 type vlessConn struct {
 	net.Conn
-	mu           sync.Mutex
+	readMu       sync.Mutex
 	writeMu      sync.Mutex
 	headerRead   bool
 	isUDP        bool
 	udpBuf       []byte
-	closeWritten bool
+	closeWritten atomic.Bool
 }
 
 func (c *vlessConn) CloseWrite() error {
-	c.mu.Lock()
-	c.closeWritten = true
-	c.mu.Unlock()
+	c.closeWritten.Store(true)
 
 	if cw, ok := c.Conn.(closeWriter); ok {
 		return cw.CloseWrite()
@@ -181,32 +197,37 @@ func (c *vlessConn) CloseWrite() error {
 	return c.Conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 }
 
-func (c *vlessConn) Read(b []byte) (int, error) {
-	c.mu.Lock()
-	if !c.headerRead {
-		respHdr := make([]byte, 2)
-		if _, err := io.ReadFull(c.Conn, respHdr); err != nil {
-			c.mu.Unlock()
-			return 0, fmt.Errorf("failed to read VLESS response header: %w", err)
-		}
-		if respHdr[0] != 0x00 {
-			c.mu.Unlock()
-			return 0, fmt.Errorf("unsupported VLESS response version: %d", respHdr[0])
-		}
-		addonLen := int(respHdr[1])
-		if addonLen > 0 {
-			addonBuf := make([]byte, addonLen)
-			if _, err := io.ReadFull(c.Conn, addonBuf); err != nil {
-				c.mu.Unlock()
-				return 0, fmt.Errorf("failed to read VLESS addon bytes: %w", err)
-			}
-		}
-		c.headerRead = true
-	}
-	closeWritten := c.closeWritten
-	c.mu.Unlock()
+func (c *vlessConn) ensureResponseHeader() error {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
 
-	if closeWritten {
+	if c.headerRead {
+		return nil
+	}
+	respHdr := make([]byte, 2)
+	if _, err := io.ReadFull(c.Conn, respHdr); err != nil {
+		return fmt.Errorf("failed to read VLESS response header: %w", err)
+	}
+	if respHdr[0] != 0x00 {
+		return fmt.Errorf("unsupported VLESS response version: %d", respHdr[0])
+	}
+	addonLen := int(respHdr[1])
+	if addonLen > 0 {
+		addonBuf := make([]byte, addonLen)
+		if _, err := io.ReadFull(c.Conn, addonBuf); err != nil {
+			return fmt.Errorf("failed to read VLESS addon bytes: %w", err)
+		}
+	}
+	c.headerRead = true
+	return nil
+}
+
+func (c *vlessConn) Read(b []byte) (int, error) {
+	if err := c.ensureResponseHeader(); err != nil {
+		return 0, err
+	}
+
+	if c.closeWritten.Load() {
 		_ = c.Conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 	}
 
@@ -218,15 +239,15 @@ func (c *vlessConn) Read(b []byte) (int, error) {
 		return 0, nil
 	}
 
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+
 	for {
-		c.mu.Lock()
 		if len(c.udpBuf) > 0 {
 			n := copy(b, c.udpBuf)
 			c.udpBuf = c.udpBuf[n:]
-			c.mu.Unlock()
 			return n, nil
 		}
-		c.mu.Unlock()
 
 		// Read 2-byte datagram length prefix
 		var lenBuf [2]byte
@@ -243,15 +264,13 @@ func (c *vlessConn) Read(b []byte) (int, error) {
 			return 0, err
 		}
 
-		c.mu.Lock()
-		if c.closeWritten {
+		if c.closeWritten.Load() {
 			_ = c.Conn.SetReadDeadline(time.Now().Add(30 * time.Second))
 		}
 		n := copy(b, packet)
 		if n < packetLen {
 			c.udpBuf = packet[n:]
 		}
-		c.mu.Unlock()
 		return n, nil
 	}
 }
@@ -330,12 +349,129 @@ func buildRequestHeader(uuidStr string, cmd byte, target string) ([]byte, error)
 		}
 	} else {
 		// Domain
+		if len(host) == 0 || len(host) > 255 {
+			return nil, fmt.Errorf("invalid domain length %d for target %q", len(host), host)
+		}
 		buf.WriteByte(0x02) // Domain
 		buf.WriteByte(byte(len(host)))
 		buf.WriteString(host)
 	}
 
 	return buf.Bytes(), nil
+}
+
+func (d *Dialer) resolveServerHost(ctx context.Context) (string, error) {
+	host := strings.TrimSpace(d.cfg.Server)
+	if host == "" {
+		return "", fmt.Errorf("missing VLESS server host")
+	}
+
+	if ip := network.ParseIPFromHostname(host); ip != nil {
+		if fakeip.DefaultPool.IsFakeIP(ip) {
+			return "", fmt.Errorf("refusing to dial VLESS server via Fake-IP %s (routing loop prevented)", ip.String())
+		}
+		return ip.String(), nil
+	}
+
+	if strings.EqualFold(host, "localhost") {
+		return host, nil
+	}
+
+	if resolvedIP, err := resolveServerViaBootstrap(ctx, host, d.bootstrap); err == nil && resolvedIP != "" {
+		return resolvedIP, nil
+	}
+
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve VLESS server %s: %w", host, err)
+	}
+	var sawFakeIP net.IP
+	for _, ipAddr := range ips {
+		if fakeip.DefaultPool.IsFakeIP(ipAddr.IP) {
+			sawFakeIP = ipAddr.IP
+			continue
+		}
+		return ipAddr.IP.String(), nil
+	}
+	if sawFakeIP != nil {
+		return "", fmt.Errorf("refusing to dial VLESS server %s via Fake-IP %s (routing loop prevented)", host, sawFakeIP.String())
+	}
+	return "", fmt.Errorf("no IP addresses found for VLESS server %s", host)
+}
+
+func resolveServerViaBootstrap(ctx context.Context, host string, bootstrap []string) (string, error) {
+	var servers []string
+	if len(bootstrap) > 0 {
+		for _, b := range bootstrap {
+			b = strings.TrimSpace(b)
+			if b == "" {
+				continue
+			}
+			if _, _, err := net.SplitHostPort(b); err != nil {
+				servers = append(servers, net.JoinHostPort(b, "53"))
+			} else {
+				servers = append(servers, b)
+			}
+		}
+	}
+	if len(servers) == 0 {
+		servers = []string{"1.1.1.1:53", "8.8.8.8:53", "77.88.8.8:53"}
+	}
+
+	raceCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	m := new(dns.Msg)
+	m.SetQuestion(dns.Fqdn(host), dns.TypeA)
+
+	type result struct {
+		ip  string
+		err error
+	}
+	ch := make(chan result, len(servers))
+
+	for _, srv := range servers {
+		go func(targetSrv string) {
+			c := &dns.Client{
+				Net:     "udp",
+				Timeout: 1500 * time.Millisecond,
+			}
+			req := m.Copy()
+			resp, _, err := c.ExchangeContext(raceCtx, req, targetSrv)
+			if err == nil && resp != nil {
+				for _, ans := range resp.Answer {
+					if a, ok := ans.(*dns.A); ok && !fakeip.DefaultPool.IsFakeIP(a.A) {
+						ch <- result{ip: a.A.String()}
+						return
+					}
+				}
+				err = fmt.Errorf("no valid A record from %s", targetSrv)
+			}
+			ch <- result{err: err}
+		}(srv)
+	}
+
+	var lastErr error
+	for i := 0; i < len(servers); i++ {
+		select {
+		case res := <-ch:
+			if res.err == nil && res.ip != "" {
+				cancel()
+				return res.ip, nil
+			}
+			lastErr = res.err
+		case <-raceCtx.Done():
+			if lastErr != nil {
+				return "", lastErr
+			}
+			return "", raceCtx.Err()
+		}
+	}
+
+	if lastErr != nil {
+		return "", lastErr
+	}
+	return "", fmt.Errorf("bootstrap resolution failed for %s", host)
 }
 
 func realityHandshake(ctx context.Context, rawConn net.Conn, cfg *config.VLESSConfig) (net.Conn, error) {

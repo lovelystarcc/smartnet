@@ -404,4 +404,101 @@ func TestQueryDoHOverlongBodyRejected(t *testing.T) {
 	}
 }
 
+func TestFakeIPBypassesVLESSAndProxyServerHosts(t *testing.T) {
+	// Start local UDP fallback DNS server returning real IP 203.0.113.10
+	pc, err := net.ListenPacket("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("ListenPacket failed: %v", err)
+	}
+	defer pc.Close()
+
+	fbSrv := &dns.Server{
+		PacketConn: pc,
+		Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+			m := new(dns.Msg)
+			m.SetReply(r)
+			m.Answer = []dns.RR{
+				&dns.A{
+					Hdr: dns.RR_Header{Name: r.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
+					A:   net.ParseIP("203.0.113.10"),
+				},
+			}
+			_ = w.WriteMsg(m)
+		}),
+	}
+	go func() { _ = fbSrv.ActivateAndServe() }()
+	defer func() { _ = fbSrv.Shutdown() }()
+
+	cfg := config.DefaultConfig()
+	_ = cfg.AddProfile(&config.Profile{
+		Name:          "vpn-fakeip",
+		Upstream:      "https://doh.example.com/dns-query",
+		ProxyUpstream: "socks5://my-proxy.example.com:1080",
+		FakeIP:        true,
+		VLESS: &config.VLESSConfig{
+			Server: "my-vless.example.com",
+			Port:   443,
+			UUID:   "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+		},
+	})
+	_ = cfg.SetActive("vpn-fakeip")
+
+	s := New(cfg)
+	s.fallbackServers = []string{pc.LocalAddr().String()}
+
+	// 1. VLESS server host must resolve via fallback (NOT Fake-IP)
+	reqVLESS := new(dns.Msg)
+	reqVLESS.SetQuestion("my-vless.example.com.", dns.TypeA)
+	wVLESS := &mockDNSWriter{}
+	s.handleDNS(wVLESS, reqVLESS)
+	if wVLESS.msg == nil || len(wVLESS.msg.Answer) == 0 {
+		t.Fatalf("expected real A record for VLESS host, got %v", wVLESS.msg)
+	}
+	vlessIP := wVLESS.msg.Answer[0].(*dns.A).A
+	if fakeip.DefaultPool.IsFakeIP(vlessIP) || !vlessIP.Equal(net.ParseIP("203.0.113.10")) {
+		t.Fatalf("VLESS server host must not receive Fake-IP; got %s", vlessIP)
+	}
+
+	// 2. ProxyUpstream host must resolve via fallback (NOT Fake-IP)
+	reqProxy := new(dns.Msg)
+	reqProxy.SetQuestion("my-proxy.example.com.", dns.TypeA)
+	wProxy := &mockDNSWriter{}
+	s.handleDNS(wProxy, reqProxy)
+	if wProxy.msg == nil || len(wProxy.msg.Answer) == 0 {
+		t.Fatalf("expected real A record for ProxyUpstream host, got %v", wProxy.msg)
+	}
+	proxyIP := wProxy.msg.Answer[0].(*dns.A).A
+	if fakeip.DefaultPool.IsFakeIP(proxyIP) || !proxyIP.Equal(net.ParseIP("203.0.113.10")) {
+		t.Fatalf("ProxyUpstream host must not receive Fake-IP; got %s", proxyIP)
+	}
+
+	// 3. Regular non-bypassed domain must still receive Fake-IP
+	reqChat := new(dns.Msg)
+	reqChat.SetQuestion("chatgpt.com.", dns.TypeA)
+	wChat := &mockDNSWriter{}
+	s.handleDNS(wChat, reqChat)
+	if wChat.msg == nil || len(wChat.msg.Answer) == 0 {
+		t.Fatal("expected Fake-IP answer for chatgpt.com")
+	}
+	if !fakeip.DefaultPool.IsFakeIP(wChat.msg.Answer[0].(*dns.A).A) {
+		t.Fatalf("expected Fake-IP for chatgpt.com, got %v", wChat.msg.Answer[0])
+	}
+
+	// 4. If fallback fails for an infra/bypassed host while FakeIP is enabled, must return SERVFAIL (never Fake-IP)
+	_ = fbSrv.Shutdown()
+	_ = pc.Close()
+
+	// Use an unreachable port on localhost for fast failure
+	failPC, _ := net.ListenPacket("udp", "127.0.0.1:0")
+	failAddr := failPC.LocalAddr().String()
+	_ = failPC.Close()
+	s.fallbackServers = []string{failAddr}
+
+	wFail := &mockDNSWriter{}
+	s.handleDNS(wFail, reqVLESS)
+	if wFail.msg == nil || wFail.msg.Rcode != dns.RcodeServerFailure {
+		t.Fatalf("expected SERVFAIL when fallback fails for VLESS host in Fake-IP mode, got %v", wFail.msg)
+	}
+}
+
 

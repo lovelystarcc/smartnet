@@ -193,3 +193,11 @@ func TestProxyControlEndpoints(t *testing.T) {
 		t.Errorf("expected CSRF request to return HTTP 403 Forbidden, got %d", csrfResp.StatusCode)
 	}
 }
+
+func TestDialRejectsUnmappedFakeIP(t *testing.T) {
+	cfg := config.DefaultConfig()
+	_, err := Dial(cfg, "tcp", "198.19.251.251:443")
+	if err == nil {
+		t.Fatal("expected Dial to reject unmapped Fake-IP 198.19.251.251:443")
+	}
+}

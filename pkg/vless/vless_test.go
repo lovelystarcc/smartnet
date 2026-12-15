@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -404,5 +405,79 @@ func TestUDPStreaming_EmptyPacketSkipped(t *testing.T) {
 	// Verify CloseWrite does not panic
 	if err := vConn.CloseWrite(); err != nil {
 		t.Logf("CloseWrite on pipe conn: %v", err)
+	}
+}
+
+func TestVLESSCloseWriteDoesNotDeadlockDuringHeaderRead(t *testing.T) {
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	vConn := &vlessConn{
+		Conn: clientConn,
+	}
+
+	readErrCh := make(chan error, 1)
+	readDataCh := make(chan string, 1)
+	go func() {
+		buf := make([]byte, 32)
+		n, err := vConn.Read(buf)
+		if err != nil {
+			readErrCh <- err
+			return
+		}
+		readDataCh <- string(buf[:n])
+	}()
+
+	// Give Read goroutine time to block inside io.ReadFull(respHdr)
+	time.Sleep(30 * time.Millisecond)
+
+	cwDone := make(chan error, 1)
+	go func() {
+		cwDone <- vConn.CloseWrite()
+	}()
+
+	select {
+	case err := <-cwDone:
+		if err != nil {
+			t.Logf("CloseWrite returned: %v", err)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("CloseWrite deadlocked while Read was blocked waiting for VLESS response header")
+	}
+
+	// Now let the server respond and verify Read completes cleanly
+	_, _ = serverConn.Write([]byte{0x00, 0x00})
+	_, _ = serverConn.Write([]byte("ok"))
+
+	select {
+	case data := <-readDataCh:
+		if data != "ok" {
+			t.Fatalf("expected 'ok', got %q", data)
+		}
+	case err := <-readErrCh:
+		t.Fatalf("Read returned unexpected error: %v", err)
+	case <-time.After(1 * time.Second):
+		t.Fatal("Read timed out after server sent response")
+	}
+}
+
+func TestBuildRequestHeaderRejectsOverlongDomain(t *testing.T) {
+	uuid := "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d"
+	longHost := strings.Repeat("a", 256) + ".com"
+	if _, err := buildRequestHeader(uuid, 0x01, longHost+":443"); err == nil {
+		t.Fatal("expected error for domain exceeding 255 bytes")
+	}
+}
+
+func TestDialerRejectsFakeIPServer(t *testing.T) {
+	dialer := NewDialer(&config.VLESSConfig{
+		Server: "198.18.0.5",
+		Port:   443,
+		UUID:   "a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+	})
+	_, err := dialer.Dial("tcp", "example.com:443")
+	if err == nil {
+		t.Fatal("expected Dialer to refuse dialing a Fake-IP VLESS server")
 	}
 }

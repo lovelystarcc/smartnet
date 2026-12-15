@@ -145,6 +145,16 @@ func (d *Device) MTU() int {
 	return d.mtu
 }
 
+// BatchSize returns the preferred packet batch size of the underlying TUN device.
+func (d *Device) BatchSize() int {
+	if d.tunDev != nil {
+		if bs := d.tunDev.BatchSize(); bs > 0 {
+			return bs
+		}
+	}
+	return 1
+}
+
 // Read reads packets from the TUN interface.
 func (d *Device) Read(bufs [][]byte, sizes []int, offset int) (int, error) {
 	return d.tunDev.Read(bufs, sizes, offset)

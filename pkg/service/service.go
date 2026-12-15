@@ -105,10 +105,14 @@ func Install(binPath string) error {
 			return err
 		}
 
-		script := fmt.Sprintf("cp %s %s && chown root:wheel %s && chmod 644 %s",
-			tmpFile, MacPlistPath, MacPlistPath, MacPlistPath)
-		if _, err := runElevated("sh", "-c", script); err != nil {
+		if _, err := runElevated("cp", tmpFile, MacPlistPath); err != nil {
 			return fmt.Errorf("failed to install plist: %w", err)
+		}
+		if _, err := runElevated("chown", "root:wheel", MacPlistPath); err != nil {
+			return fmt.Errorf("failed to set plist ownership: %w", err)
+		}
+		if _, err := runElevated("chmod", "644", MacPlistPath); err != nil {
+			return fmt.Errorf("failed to set plist permissions: %w", err)
 		}
 
 		return Start()
@@ -149,10 +153,17 @@ WantedBy=multi-user.target
 			return err
 		}
 
-		script := fmt.Sprintf("cp %s %s && chmod 644 %s && systemctl daemon-reload && systemctl enable --now smartnet",
-			tmpFile, LinuxUnit, LinuxUnit)
-		if _, err := runElevated("sh", "-c", script); err != nil {
+		if _, err := runElevated("cp", tmpFile, LinuxUnit); err != nil {
 			return fmt.Errorf("failed to install systemd unit: %w", err)
+		}
+		if _, err := runElevated("chmod", "644", LinuxUnit); err != nil {
+			return fmt.Errorf("failed to set systemd unit permissions: %w", err)
+		}
+		if _, err := runElevated("systemctl", "daemon-reload"); err != nil {
+			return fmt.Errorf("failed to reload systemd: %w", err)
+		}
+		if _, err := runElevated("systemctl", "enable", "--now", "smartnet"); err != nil {
+			return fmt.Errorf("failed to enable smartnet service: %w", err)
 		}
 		return nil
 	}
@@ -172,10 +183,15 @@ func Uninstall() error {
 		return err
 	}
 	if runtime.GOOS == "linux" {
-		_, _ = runElevated("sh", "-c", fmt.Sprintf("systemctl disable --now smartdns && rm -f %s", LegacyLinuxUnit))
-		script := fmt.Sprintf("systemctl disable --now smartnet && rm -f %s && systemctl daemon-reload", LinuxUnit)
-		_, err := runElevated("sh", "-c", script)
-		return err
+		_, _ = runElevated("systemctl", "disable", "--now", "smartdns")
+		_, _ = runElevated("rm", "-f", LegacyLinuxUnit)
+		_, errDisable := runElevated("systemctl", "disable", "--now", "smartnet")
+		_, errRm := runElevated("rm", "-f", LinuxUnit)
+		_, _ = runElevated("systemctl", "daemon-reload")
+		if errRm != nil {
+			return errRm
+		}
+		return errDisable
 	}
 	if runtime.GOOS == "windows" {
 		return windowsUninstall()

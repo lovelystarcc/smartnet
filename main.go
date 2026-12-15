@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
@@ -35,7 +36,7 @@ import (
 	"github.com/miekg/dns"
 )
 
-const Version = "2.2.0"
+const Version = "2.2.1"
 
 func printHelp() {
 	fmt.Printf(`%sSmartNet CLI v%s%s — DNS, VLESS-Reality VPN & Transparent TUN Proxy
@@ -1383,6 +1384,29 @@ func handleUpdate() {
 	}
 }
 
+// isSafePurgeDir returns true only if dir's basename is explicitly a dedicated
+// smartnet/smartdns directory, preventing accidental rm -rf of $HOME, /etc, etc.
+func isSafePurgeDir(dir string) bool {
+	normalized := strings.ReplaceAll(strings.TrimSpace(dir), "\\", "/")
+	cleaned := path.Clean(normalized)
+	if cleaned == "" || cleaned == "." || cleaned == "/" {
+		return false
+	}
+	base := strings.ToLower(path.Base(cleaned))
+	return base == "smartnet" || base == "smartdns" || base == ".smartnet" || base == ".smartdns"
+}
+
+func buildWindowsUninstallCommand(execPath, execDir string) string {
+	escapePS := func(s string) string {
+		return strings.ReplaceAll(s, "'", "''")
+	}
+	psDel := fmt.Sprintf("Start-Sleep -Seconds 1; Remove-Item -LiteralPath '%s' -Force -ErrorAction SilentlyContinue", escapePS(execPath))
+	if isSafePurgeDir(execDir) {
+		psDel += fmt.Sprintf("; Remove-Item -LiteralPath '%s' -Recurse -Force -ErrorAction SilentlyContinue", escapePS(execDir))
+	}
+	return psDel
+}
+
 func handleUninstall() {
 	purge := false
 	for _, arg := range os.Args[2:] {
@@ -1409,10 +1433,12 @@ func handleUninstall() {
 		fmt.Printf("%sWarning: error during service uninstall: %v%s\n", tester.Yellow, err, tester.Reset)
 	}
 
-	// 3. Clear any active or stale routes
-	if cfg, err := config.Load(); err == nil && cfg != nil {
-		if active := cfg.GetActive(); active != nil && active.Upstream != "" {
-			network.ClearStaleRoutes(active.Upstream)
+	// 3. Clear any active or stale routes (only load config if it already exists)
+	if _, statErr := os.Stat(config.GetConfigPath()); statErr == nil {
+		if cfg, err := config.Load(); err == nil && cfg != nil {
+			if active := cfg.GetActive(); active != nil && active.Upstream != "" {
+				network.ClearStaleRoutes(active.Upstream)
+			}
 		}
 	}
 
@@ -1473,7 +1499,9 @@ func handleUninstall() {
 
 		if cPath := config.GetConfigPath(); cPath != "" {
 			filesToPurge = append(filesToPurge, cPath)
-			dirsToPurge = append(dirsToPurge, filepath.Dir(cPath))
+			if cDir := filepath.Dir(cPath); isSafePurgeDir(cDir) {
+				dirsToPurge = append(dirsToPurge, cDir)
+			}
 		}
 		if lPath := config.GetLogPath(); lPath != "" {
 			filesToPurge = append(filesToPurge, lPath)
@@ -1487,6 +1515,9 @@ func handleUninstall() {
 			}
 		}
 		for _, d := range dirsToPurge {
+			if !isSafePurgeDir(d) {
+				continue
+			}
 			if _, err := os.Stat(d); err == nil {
 				if err := os.RemoveAll(d); err != nil && runtime.GOOS != "windows" {
 					_, _ = service.RunElevated("rm", "-rf", d)
@@ -1535,11 +1566,7 @@ func handleUninstall() {
 		cmdPS := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", psCleanPath)
 		_ = cmdPS.Run()
 
-		delScript := fmt.Sprintf("timeout /t 1 /nobreak >nul & del /f /q \"%s\" 2>nul", execPath)
-		if strings.Contains(strings.ToLower(execDir), "smartnet") {
-			delScript += fmt.Sprintf(" & rmdir /s /q \"%s\" 2>nul", execDir)
-		}
-		cmdDel := exec.Command("cmd.exe", "/c", delScript)
+		cmdDel := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", buildWindowsUninstallCommand(execPath, execDir))
 		_ = cmdDel.Start()
 
 		fmt.Printf("%sSmartNet has been successfully uninstalled from this computer.%s\n", tester.Green, tester.Reset)

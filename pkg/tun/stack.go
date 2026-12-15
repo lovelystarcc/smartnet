@@ -131,13 +131,23 @@ func (st *Stack) Stop() {
 	st.wg.Wait()
 }
 
+// tunPacketOffset reserves headroom before packet payloads (covers macOS 4-byte PI header
+// and Linux 10-byte virtioNetHdrLen when IFF_VNET_HDR is enabled).
+const tunPacketOffset = 16
+
 func (st *Stack) pumpTUNToStack() {
 	defer st.wg.Done()
 
-	const offset = 4
-	bufs := make([][]byte, 1)
-	bufs[0] = make([]byte, st.dev.MTU()+offset)
-	sizes := make([]int, 1)
+	batchSize := st.dev.BatchSize()
+	if batchSize < 1 {
+		batchSize = 1
+	}
+	bufLen := st.dev.MTU() + tunPacketOffset
+	bufs := make([][]byte, batchSize)
+	for i := range bufs {
+		bufs[i] = make([]byte, bufLen)
+	}
+	sizes := make([]int, batchSize)
 
 	for {
 		select {
@@ -146,7 +156,7 @@ func (st *Stack) pumpTUNToStack() {
 		default:
 		}
 
-		n, err := st.dev.Read(bufs, sizes, offset)
+		n, err := st.dev.Read(bufs, sizes, tunPacketOffset)
 		if err != nil {
 			select {
 			case <-st.ctx.Done():
@@ -156,32 +166,35 @@ func (st *Stack) pumpTUNToStack() {
 				continue
 			}
 		}
-		if n == 0 || sizes[0] == 0 {
+		if n <= 0 {
 			continue
 		}
 
-		packetData := bufs[0][offset : offset+sizes[0]]
-		if len(packetData) < 20 {
-			continue
-		}
-		ipVer := packetData[0] >> 4
-		if ipVer != 4 {
-			continue
-		}
+		for i := 0; i < n && i < len(bufs); i++ {
+			sz := sizes[i]
+			if sz < 20 || tunPacketOffset+sz > len(bufs[i]) {
+				continue
+			}
 
-		buf := buffer.MakeWithData(packetData)
-		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
-			Payload: buf,
-		})
-		st.linkEP.InjectInbound(ipv4.ProtocolNumber, pkt)
-		pkt.DecRef()
+			packetData := bufs[i][tunPacketOffset : tunPacketOffset+sz]
+			ipVer := packetData[0] >> 4
+			if ipVer != 4 {
+				continue
+			}
+
+			buf := buffer.MakeWithData(packetData)
+			pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
+				Payload: buf,
+			})
+			st.linkEP.InjectInbound(ipv4.ProtocolNumber, pkt)
+			pkt.DecRef()
+		}
 	}
 }
 
 func (st *Stack) pumpStackToTUN() {
 	defer st.wg.Done()
 
-	const offset = 4
 	for {
 		pkt := st.linkEP.ReadContext(st.ctx)
 		if pkt == nil {
@@ -191,11 +204,12 @@ func (st *Stack) pumpStackToTUN() {
 		view := pkt.ToView()
 		pktBytes := view.AsSlice()
 		if len(pktBytes) > 0 {
-			outBuf := make([]byte, len(pktBytes)+offset)
-			copy(outBuf[offset:], pktBytes)
-			_, _ = st.dev.Write([][]byte{outBuf}, offset)
+			outBuf := make([]byte, len(pktBytes)+tunPacketOffset)
+			copy(outBuf[tunPacketOffset:], pktBytes)
+			_, _ = st.dev.Write([][]byte{outBuf}, tunPacketOffset)
 		}
 		view.Release()
+		pkt.DecRef()
 	}
 }
 
@@ -225,9 +239,11 @@ func (st *Stack) forwardTCP(localConn net.Conn, destIP net.IP, destPort uint16) 
 
 	targetHost := destIP.String()
 	if fakeip.DefaultPool.IsFakeIP(destIP) {
-		if realDomain, found := fakeip.DefaultPool.LookupIP(destIP); found {
-			targetHost = realDomain
+		realDomain, found := fakeip.DefaultPool.LookupIP(destIP)
+		if !found {
+			return
 		}
+		targetHost = realDomain
 	}
 	targetAddr := net.JoinHostPort(targetHost, strconv.Itoa(int(destPort)))
 
@@ -284,9 +300,11 @@ func (st *Stack) forwardUDP(localConn net.Conn, destIP net.IP, destPort uint16) 
 
 	targetHost := destIP.String()
 	if fakeip.DefaultPool.IsFakeIP(destIP) {
-		if realDomain, found := fakeip.DefaultPool.LookupIP(destIP); found {
-			targetHost = realDomain
+		realDomain, found := fakeip.DefaultPool.LookupIP(destIP)
+		if !found {
+			return
 		}
+		targetHost = realDomain
 	}
 	targetAddr := net.JoinHostPort(targetHost, strconv.Itoa(int(destPort)))
 

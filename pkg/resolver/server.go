@@ -536,12 +536,18 @@ func (s *Server) handleDNS(w dns.ResponseWriter, r *dns.Msg) {
 		fakeIPEnabled = active.FakeIP
 	}
 
-	// 1. Split DNS Check: domestic (.ru, banks, gov) & local intranet bypass
-	if rules.ShouldBypass(q.Name, customBypass, customProxy) {
+	isInfra := isProfileInfraHost(q.Name, active)
+
+	// 1. Split DNS Check: profile infra hosts (VLESS/proxy/DoH) & domestic/LAN bypass
+	if isInfra || rules.ShouldBypass(q.Name, customBypass, customProxy) {
 		resp, err := s.queryFallback(r)
 		if err == nil && resp != nil {
 			resp.Id = r.Id
 			_ = w.WriteMsg(resp)
+			return
+		}
+		if isInfra || fakeIPEnabled {
+			dns.HandleFailed(w, r)
 			return
 		}
 	}
@@ -690,6 +696,52 @@ func (s *Server) handleDNS(w dns.ResponseWriter, r *dns.Msg) {
 	resp := res.resp.Copy()
 	resp.Id = r.Id
 	_ = w.WriteMsg(resp)
+}
+
+func extractHostname(rawURL string) string {
+	if rawURL == "" {
+		return ""
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
+func isProfileInfraHost(qName string, active *config.Profile) bool {
+	if active == nil {
+		return false
+	}
+	cleanQ := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(qName), "."))
+	if cleanQ == "" {
+		return false
+	}
+
+	var candidates []string
+	if active.VLESS != nil && active.VLESS.Server != "" {
+		candidates = append(candidates, active.VLESS.Server)
+	}
+	if h := extractHostname(active.ProxyUpstream); h != "" {
+		candidates = append(candidates, h)
+	}
+	if h := extractHostname(active.Upstream); h != "" {
+		candidates = append(candidates, h)
+	}
+	if h := extractHostname(active.BackupUpstream); h != "" {
+		candidates = append(candidates, h)
+	}
+
+	for _, c := range candidates {
+		cleanC := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(c), "."))
+		if cleanC == "" || net.ParseIP(cleanC) != nil {
+			continue
+		}
+		if cleanQ == cleanC {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) queryDoH(req *dns.Msg, dohURL string) (*dns.Msg, error) {
